@@ -64,7 +64,15 @@ export default function ScanScale() {
   const hasShownBoxRef = useRef(false);
 
   const trackerRef = useRef(
-    createDualEngineTracker({ required: REQUIRED_FRAMES, windowSize: 6, maxGapMs: 700, min7SegConfidence: 0.68 })
+    createDualEngineTracker({
+      required: REQUIRED_FRAMES,
+      mlRequired: 3,
+      windowSize: 6,
+      maxGapMs: 750,
+      min7SegConfidence: 0.7,
+      minSingle7SegConfidence: 0.8,
+      minSettleMs: 120,
+    })
   );
   const finishedRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -187,31 +195,31 @@ export default function ScanScale() {
         if (isFirst) {
           st.weigh(bottle.id, val);
           setSavedLabel(`เริ่มนับที่ ${Math.max(0, val - bottle.tare)} ml`);
-          timerRef.current = setTimeout(() => router.replace('/'), 750);
+          timerRef.current = setTimeout(() => router.replace('/'), 500);
           return;
         }
         if (res.kind === 'belowTare' || (res.kind === 'drink' && res.big)) {
           // Safety guard: suspicious reading -> let user review in weigh screen!
-          timerRef.current = setTimeout(() => closeToWeigh(val), 280);
+          timerRef.current = setTimeout(() => closeToWeigh(val), 240);
           return;
         }
         st.weigh(bottle.id, val);
         if (res.kind === 'drink') setSavedLabel(`บันทึกแล้ว · ดื่มไป ${res.ml} ml`);
         else if (res.kind === 'refill') setSavedLabel(`บันทึกแล้ว · เติม +${res.added} ml`);
         else setSavedLabel(`บันทึกแล้ว · ${val} g`);
-        timerRef.current = setTimeout(() => router.replace('/'), 750);
+        timerRef.current = setTimeout(() => router.replace('/'), 500);
         return;
       }
 
       // Fill mode
       const fill = evaluateFill(bottle, val);
       if (fill.kind !== 'ok') {
-        timerRef.current = setTimeout(() => closeToWeigh(val), 280);
+        timerRef.current = setTimeout(() => closeToWeigh(val), 240);
         return;
       }
       st.fill(bottle.id, val);
       setSavedLabel(fill.added === null ? `บันทึกแล้ว · ${fill.total} ml` : `บันทึกแล้ว · เติม +${fill.added} ml`);
-      timerRef.current = setTimeout(() => router.replace('/'), 750);
+      timerRef.current = setTimeout(() => router.replace('/'), 500);
     },
     [bottle, mode, st, closeToWeigh, boxScale]
   );
@@ -224,7 +232,7 @@ export default function ScanScale() {
       const conf = typeof e.nativeEvent.confidence === 'number' ? e.nativeEvent.confidence : 1;
       const parsed = parseScaleReading(raw, range);
 
-      if (parsed !== null && box && (source !== '7seg' || conf >= 0.68)) {
+      if (parsed !== null && box && (source !== '7seg' || conf >= 0.7)) {
         animateToBox(box);
       }
 
@@ -232,9 +240,14 @@ export default function ScanScale() {
       setLiveValue(state.candidate);
       setProgress(state.count);
       if (source === '7seg' && parsed !== null) {
-        setEngineInfo((prev) => ({ ...prev, seg: parsed, segConf: conf }));
+        const pct = Math.round(conf * 100);
+        setEngineInfo((prev) =>
+          prev.seg === parsed && Math.round(prev.segConf * 100) === pct
+            ? prev
+            : { ...prev, seg: parsed, segConf: conf }
+        );
       } else if (source === 'mlkit' && parsed !== null) {
-        setEngineInfo((prev) => ({ ...prev, ml: parsed }));
+        setEngineInfo((prev) => (prev.ml === parsed ? prev : { ...prev, ml: parsed }));
       }
 
       if (state.stable !== null) {
@@ -261,7 +274,8 @@ export default function ScanScale() {
 
   const scannerAvailable = isNativeScaleScannerAvailable() && NativeScaleScanner !== null;
   const isLocked = lockedValue !== null;
-  const accent = isLocked ? C.mint : C.primary;
+  const scanAccent = '#5EEAD4';
+  const accent = isLocked ? '#34D399' : scanAccent;
   const cornerThickness = isLocked ? 4 : 3;
 
   return (
@@ -287,7 +301,7 @@ export default function ScanScale() {
             StyleSheet.absoluteFill,
             {
               borderRadius: CORNER_RADIUS,
-              backgroundColor: isLocked ? 'rgba(67,211,168,0.18)' : 'rgba(77,178,255,0.10)',
+              backgroundColor: isLocked ? 'rgba(52,211,153,0.20)' : 'rgba(94,234,212,0.12)',
             },
           ]}
         />
@@ -356,7 +370,7 @@ export default function ScanScale() {
             borderRadius: R.pill,
             backgroundColor: isLocked ? 'rgba(67,211,168,0.92)' : 'rgba(7,18,36,0.82)',
             borderWidth: 1,
-            borderColor: isLocked ? C.mint : 'rgba(77,178,255,0.65)',
+            borderColor: accent,
           }}
         >
           <Txt style={{ fontFamily: F.num, fontSize: 16, color: isLocked ? '#041E17' : '#fff' }}>
@@ -481,10 +495,10 @@ export default function ScanScale() {
                         paddingHorizontal: 12,
                         paddingVertical: 5,
                         borderRadius: R.pill,
-                        backgroundColor: active ? C.primary : 'transparent',
+                        backgroundColor: active ? scanAccent : 'transparent',
                       }}
                     >
-                      <Txt style={{ fontFamily: F.num, fontSize: 12, color: active ? '#041224' : 'rgba(255,255,255,0.88)' }}>
+                      <Txt style={{ fontFamily: F.num, fontSize: 12, color: active ? '#06201D' : 'rgba(255,255,255,0.88)' }}>
                         {z === 1 ? '1×' : `${z}×`}
                       </Txt>
                     </Jelly>
@@ -497,9 +511,9 @@ export default function ScanScale() {
                   paddingHorizontal: 14,
                   paddingVertical: 8,
                   borderRadius: R.pill,
-                  backgroundColor: 'rgba(7,18,36,0.62)',
+                  backgroundColor: 'rgba(15,24,22,0.72)',
                   borderWidth: 1,
-                  borderColor: 'rgba(255,255,255,0.14)',
+                  borderColor: 'rgba(255,255,255,0.16)',
                 }}
               >
                 <Txt style={{ fontFamily: F.semi, fontSize: 12, color: '#fff' }}>กรอกเอง</Txt>
@@ -515,7 +529,7 @@ export default function ScanScale() {
                     width: 8,
                     height: 8,
                     borderRadius: 4,
-                    backgroundColor: i < progress ? (isLocked ? C.mint : C.primary) : 'rgba(255,255,255,0.32)',
+                    backgroundColor: i < progress ? accent : 'rgba(255,255,255,0.32)',
                   }}
                 />
               ))}

@@ -2,16 +2,16 @@
   "expo": {
     "name": "Mizu",
     "slug": "mizu",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "dark",
+    "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#DDF0FF",
+        "backgroundColor": "#F6F3EC",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
@@ -39,14 +39,14 @@
         {
           "image": "./assets/splash-icon.png",
           "imageWidth": 160,
-          "backgroundColor": "#071224"
+          "backgroundColor": "#F6F3EC"
         }
       ],
       [
         "expo-notifications",
         {
           "icon": "./assets/notification-icon.png",
-          "color": "#4DB2FF"
+          "color": "#196A62"
         }
       ],
       "expo-status-bar",
@@ -62,6 +62,6 @@
       ]
     ],
     "scheme": "mizu",
-    "backgroundColor": "#071224"
+    "backgroundColor": "#F6F3EC"
   }
 }

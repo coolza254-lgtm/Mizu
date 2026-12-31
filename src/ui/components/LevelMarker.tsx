@@ -37,15 +37,15 @@ export function LevelMarker({ level, capacity, centerX, height, visible = true, 
         <View style={{ position: 'absolute', left: centerX - bodyHalf * 0.8, width: bodyHalf * 1.8 + 60, top: yFor(target) - 9, height: 18, flexDirection: 'row', alignItems: 'center' }}>
           <View style={{ width: bodyHalf * 1.6, flexDirection: 'row', justifyContent: 'space-between' }}>
             {Array.from({ length: 11 }, (_, i) => (
-              <View key={i} style={{ width: 6, height: 2, borderRadius: 1, backgroundColor: C.white, opacity: 0.9 }} />
+              <View key={i} style={{ width: 6, height: 2, borderRadius: 1, backgroundColor: C.primary, opacity: 0.78 }} />
             ))}
           </View>
-          <Txt style={{ marginLeft: bodyHalf * 0.2 + 6, fontFamily: F.semi, fontSize: 11, lineHeight: 18, color: C.mint }}>ถึงตรงนี้</Txt>
+          <Txt style={{ marginLeft: bodyHalf * 0.2 + 6, fontFamily: F.semi, fontSize: 11, lineHeight: 18, color: C.primary }}>ถึงตรงนี้</Txt>
         </View>
       )}
       <Animated.View style={[{ position: 'absolute', left: centerX + bodyHalf + 4, top: 0, height: 24, flexDirection: 'row', alignItems: 'center' }, pointer]}>
-        <View style={{ width: 0, height: 0, borderTopWidth: 5, borderBottomWidth: 5, borderRightWidth: 7, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderRightColor: C.primaryDark }} />
-        <View style={{ width: 18, height: 1.5, backgroundColor: C.primaryDark }} />
+        <View style={{ width: 0, height: 0, borderTopWidth: 5, borderBottomWidth: 5, borderRightWidth: 7, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderRightColor: C.primary }} />
+        <View style={{ width: 16, height: 1.5, backgroundColor: C.primary }} />
       </Animated.View>
     </Animated.View>
   );

@@ -6,27 +6,36 @@ import { Txt } from './Txt';
 
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'];
 
-/** Big in-app keypad: no system keyboard, thumb-friendly. */
+/** Clean tactile keypad: crisp matte white keys with subtle hairlines. */
 export function NumPad({ onKey, allowDot = false }: { onKey: (k: string) => void; allowDot?: boolean }) {
   return (
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 8 }}>
       {KEYS.map((k) => {
-        if (k === '.' && !allowDot) return <View key={k} style={{ width: '100%', height: 54 }} />;
+        if (k === '.' && !allowDot) return <View key={k} style={{ width: '100%', height: 52 }} />;
         return (
           <Jelly
             key={k}
             onPress={() => onKey(k)}
             onLongPress={k === 'del' ? () => onKey('clear') : undefined}
-            style={{ width: '100%', height: 54, borderRadius: R.md, backgroundColor: k === 'del' ? C.raised : C.soft, alignItems: 'center', justifyContent: 'center' }}
+            style={{
+              width: '100%',
+              height: 52,
+              borderRadius: R.md,
+              backgroundColor: k === 'del' ? C.soft : C.surface,
+              borderWidth: 1,
+              borderColor: C.line,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
             haptic="light"
           >
             {k === 'del' ? (
-              <Svg width={28} height={20} viewBox="0 0 28 20">
-                <Path d="M9 1 H25 a2 2 0 0 1 2 2 V17 a2 2 0 0 1 -2 2 H9 L1 10 Z" stroke={C.text} strokeWidth={2} fill="none" strokeLinejoin="round" />
-                <Path d="M13 6 L20 13 M20 6 L13 13" stroke={C.text} strokeWidth={2} strokeLinecap="round" />
+              <Svg width={26} height={18} viewBox="0 0 28 20">
+                <Path d="M9 1 H25 a2 2 0 0 1 2 2 V17 a2 2 0 0 1 -2 2 H9 L1 10 Z" stroke={C.sub} strokeWidth={2} fill="none" strokeLinejoin="round" />
+                <Path d="M13 6 L20 13 M20 6 L13 13" stroke={C.sub} strokeWidth={2} strokeLinecap="round" />
               </Svg>
             ) : (
-              <Txt style={{ fontFamily: F.num, fontSize: 26 }}>{k}</Txt>
+              <Txt style={{ fontFamily: F.num, fontSize: 24, color: C.text }}>{k}</Txt>
             )}
           </Jelly>
         );

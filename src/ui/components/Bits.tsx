@@ -15,17 +15,17 @@ export function Chip({ label, onPress, active, color = C.primary, small }: { lab
     <Jelly
       onPress={onPress}
       style={{
-        paddingHorizontal: small ? 12 : 16,
-        height: small ? 32 : 40,
+        paddingHorizontal: small ? 13 : 16,
+        height: small ? 34 : 40,
         borderRadius: R.pill,
-        backgroundColor: active ? color : C.soft,
+        backgroundColor: active ? color : C.surface,
         borderWidth: 1,
         borderColor: active ? color : C.line,
         alignItems: 'center',
         justifyContent: 'center',
       }}
     >
-      <Txt style={{ fontFamily: F.semi, fontSize: small ? 13 : 14, color: active ? '#fff' : C.text }}>{label}</Txt>
+      <Txt style={{ fontFamily: F.semi, fontSize: small ? 13 : 14, color: active ? C.white : C.text }}>{label}</Txt>
     </Jelly>
   );
 }
@@ -33,16 +33,27 @@ export function Chip({ label, onPress, active, color = C.primary, small }: { lab
 export function Segmented<T extends string>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange: (v: T) => void }) {
   return (
     <View style={{ flexDirection: 'row', backgroundColor: C.soft, borderRadius: R.pill, padding: 4 }}>
-      {options.map((o) => (
-        <View key={o.value} style={{ flex: 1 }}>
-          <Jelly
-            onPress={() => onChange(o.value)}
-            style={{ height: 36, borderRadius: R.pill, alignItems: 'center', justifyContent: 'center', backgroundColor: value === o.value ? C.raised : 'transparent' }}
-          >
-            <Txt style={{ fontFamily: F.semi, fontSize: 14, color: value === o.value ? C.primaryDark : C.sub }}>{o.label}</Txt>
-          </Jelly>
-        </View>
-      ))}
+      {options.map((o) => {
+        const active = value === o.value;
+        return (
+          <View key={o.value} style={{ flex: 1 }}>
+            <Jelly
+              onPress={() => onChange(o.value)}
+              style={{
+                height: 36,
+                borderRadius: R.pill,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: active ? C.surface : 'transparent',
+                borderWidth: active ? 1 : 0,
+                borderColor: active ? C.line : 'transparent',
+              }}
+            >
+              <Txt style={{ fontFamily: F.semi, fontSize: 13.5, color: active ? C.primary : C.sub }}>{o.label}</Txt>
+            </Jelly>
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -68,7 +79,7 @@ export function Stepper({ value, onChange, step = 1, min = -Infinity, max = Infi
       onPressOut={stop}
       style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: C.soft, alignItems: 'center', justifyContent: 'center' }}
     >
-      <Txt style={{ fontFamily: F.num, fontSize: 20, color: C.primaryDark, marginTop: -2 }} >
+      <Txt style={{ fontFamily: F.num, fontSize: 20, color: C.primary, marginTop: -2 }}>
         {label}
       </Txt>
     </Jelly>
@@ -104,7 +115,7 @@ export function Row({ label, sub, right, onPress }: { label: string; sub?: strin
 }
 
 export function Toggle({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
-  return <Switch value={value} onValueChange={onChange} trackColor={{ true: C.primary, false: C.line }} thumbColor="#fff" />;
+  return <Switch value={value} onValueChange={onChange} trackColor={{ true: C.primary, false: 'rgba(30,36,33,0.16)' }} thumbColor={C.white} />;
 }
 
 export function Divider() {
@@ -120,28 +131,69 @@ export function UndoBar({ label, onUndo, onHide }: { label: string; onUndo: () =
     <Animated.View
       entering={FadeInDown.springify().damping(14)}
       exiting={FadeOutDown}
-      style={[{ position: 'absolute', left: 16, right: 16, bottom: 16, backgroundColor: C.raised, borderWidth: 1, borderColor: C.line, borderRadius: R.pill, paddingLeft: 20, paddingRight: 6, height: 52, flexDirection: 'row', alignItems: 'center' }]}
+      style={{
+        position: 'absolute',
+        left: 18,
+        right: 18,
+        bottom: 16,
+        backgroundColor: C.text,
+        borderRadius: R.pill,
+        paddingLeft: 20,
+        paddingRight: 6,
+        height: 52,
+        flexDirection: 'row',
+        alignItems: 'center',
+      }}
     >
-      <Txt style={{ color: '#fff', flex: 1, fontFamily: F.semi }}>{label}</Txt>
-      <Jelly onPress={onUndo} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 16, height: 40, borderRadius: R.pill, backgroundColor: 'rgba(255,255,255,0.15)' }}>
-        <IconUndo color="#fff" />
-        <Txt style={{ color: '#fff', fontFamily: F.semi }}>ย้อนกลับ</Txt>
+      <Txt style={{ color: C.white, flex: 1, fontFamily: F.semi, fontSize: 14 }}>{label}</Txt>
+      <Jelly onPress={onUndo} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14, height: 38, borderRadius: R.pill, backgroundColor: 'rgba(255,255,255,0.14)' }}>
+        <IconUndo color={C.white} />
+        <Txt style={{ color: C.white, fontFamily: F.semi, fontSize: 13 }}>ย้อนกลับ</Txt>
       </Jelly>
     </Animated.View>
   );
 }
 
-export function PrimaryButton({ label, onPress, color = C.primary, icon, disabled, onLongPress, style }: { label: string; onPress?: () => void; color?: string; icon?: ReactNode; disabled?: boolean; onLongPress?: () => void; style?: StyleProp<ViewStyle> }) {
+export function PrimaryButton({
+  label,
+  onPress,
+  color = C.primary,
+  textColor = C.white,
+  icon,
+  disabled,
+  onLongPress,
+  style,
+}: {
+  label: string;
+  onPress?: () => void;
+  color?: string;
+  textColor?: string;
+  icon?: ReactNode;
+  disabled?: boolean;
+  onLongPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+}) {
   return (
     <Jelly
       onPress={onPress}
       onLongPress={onLongPress}
       disabled={disabled}
       haptic="medium"
-      style={[{ height: 58, borderRadius: R.lg, backgroundColor: color, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 }, style]}
+      style={[
+        {
+          height: 54,
+          borderRadius: R.md,
+          backgroundColor: color,
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: 10,
+        },
+        style,
+      ]}
     >
       {icon}
-      <Txt style={{ color: '#fff', fontFamily: F.title, fontSize: 18 }}>{label}</Txt>
+      <Txt style={{ color: textColor, fontFamily: F.title, fontSize: 16.5 }}>{label}</Txt>
     </Jelly>
   );
 }

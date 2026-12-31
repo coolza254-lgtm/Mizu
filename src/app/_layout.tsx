@@ -1,4 +1,4 @@
-import { Prompt_400Regular, Prompt_500Medium, Prompt_600SemiBold } from '@expo-google-fonts/prompt';
+import { K2D_400Regular, K2D_500Medium, K2D_600SemiBold, K2D_700Bold } from '@expo-google-fonts/k2d';
 import * as Notifications from 'expo-notifications';
 import { useFonts } from 'expo-font';
 import { router, Stack } from 'expo-router';
@@ -15,7 +15,7 @@ import { C } from '../ui/theme';
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 export default function RootLayout() {
-  const [fontsLoaded] = useFonts({ Prompt_400Regular, Prompt_500Medium, Prompt_600SemiBold });
+  const [fontsLoaded] = useFonts({ K2D_400Regular, K2D_500Medium, K2D_600SemiBold, K2D_700Bold });
   const ready = useApp((s) => s.ready);
   const [booted, setBooted] = useState(false);
   const lastResponse = Notifications.useLastNotificationResponse();
@@ -55,7 +55,7 @@ export default function RootLayout() {
 
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
-      <StatusBar style="light" />
+      <StatusBar style="dark" />
       <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: C.bg }, animation: 'fade_from_bottom' }}>
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="weigh" options={{ presentation: 'modal', animation: 'slide_from_bottom' }} />

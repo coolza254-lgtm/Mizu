@@ -188,12 +188,12 @@ export default function Stats() {
                           width: (chartW - 6 * 6) / 7,
                           aspectRatio: 1,
                           borderRadius: 10,
-                          backgroundColor: p >= 1 ? C.primary : p > 0 ? `rgba(77,178,255,${0.15 + p * 0.55})` : C.soft,
+                          backgroundColor: p >= 1 ? C.primary : p > 0 ? `rgba(25,106,98,${0.14 + p * 0.50})` : C.soft,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
                       >
-                        <Txt style={{ fontFamily: F.numMed, fontSize: 12, color: p >= 1 ? '#fff' : C.sub }}>{Number(d.key.slice(8))}</Txt>
+                        <Txt style={{ fontFamily: F.numMed, fontSize: 12, color: p >= 0.72 ? C.white : C.sub }}>{Number(d.key.slice(8))}</Txt>
                       </View>
                     );
                   })}

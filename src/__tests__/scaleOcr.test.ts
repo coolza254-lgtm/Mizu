@@ -27,17 +27,23 @@ describe('parseScaleReading', () => {
     expect(parseScaleReading('5B4', range)).toBe(584);
   });
 
-  it('rejects pure words and out-of-range noise', () => {
+  it('rejects pure words, negative numbers, and out-of-range noise', () => {
     expect(parseScaleReading('UNIT TARE', range)).toBeNull();
     expect(parseScaleReading('Simplus', range)).toBeNull();
     expect(parseScaleReading('74', range)).toBeNull();
     expect(parseScaleReading('5741', range)).toBeNull();
     expect(parseScaleReading('0', range)).toBeNull();
+    expect(parseScaleReading('-574', range)).toBeNull();
+    expect(parseScaleReading('- 574 g', range)).toBeNull();
+    expect(parseScaleReading('−574', range)).toBeNull();
   });
 
-  it('rounds decimals cleanly', () => {
+  it('rounds decimals and handles comma decimal vs thousands separator', () => {
     expect(parseScaleReading('574.2', range)).toBe(574);
     expect(parseScaleReading('574.8 g', range)).toBe(575);
+    expect(parseScaleReading('574,2', range)).toBe(574);
+    expect(parseScaleReading('574,8 g', range)).toBe(575);
+    expect(parseScaleReading('1,150 g', range)).toBe(1150);
   });
 
   it('prefers the longest valid number when multiple appear', () => {
@@ -86,6 +92,73 @@ describe('createDualEngineTracker', () => {
     expect(tracker.push('mlkit', 424, 0.85, 200).stable).toBeNull();
     const locked = tracker.push('mlkit', 424, 0.85, 320);
     expect(locked.stable).toBe(424);
+    expect(locked.crossConfirmed).toBe(false);
+  });
+
+  it('blocks 7-seg from locking a misread when ML Kit actively disagrees', () => {
+    const tracker = createDualEngineTracker({
+      required: 4,
+      mlRequired: 3,
+      maxGapMs: 750,
+      min7SegConfidence: 0.7,
+      minSingle7SegConfidence: 0.8,
+      minSettleMs: 120,
+    });
+
+    // ML Kit sees real value 574; fast 7-seg spams systematic misread 514
+    expect(tracker.push('mlkit', 574, 0.9, 100).stable).toBeNull();
+    expect(tracker.push('7seg', 514, 0.88, 130).stable).toBeNull();
+    expect(tracker.push('7seg', 514, 0.88, 160).stable).toBeNull();
+    expect(tracker.push('7seg', 514, 0.88, 190).stable).toBeNull();
+    expect(tracker.push('7seg', 514, 0.88, 220).stable).toBeNull();
+    expect(tracker.push('7seg', 514, 0.88, 260).stable).toBeNull();
+
+    // ML Kit confirms 574 consistently (mlRequired + 1 = 4 reads during conflict) and wins accurately!
+    expect(tracker.push('mlkit', 574, 0.9, 270).stable).toBeNull();
+    expect(tracker.push('mlkit', 574, 0.9, 320).stable).toBeNull();
+    const locked = tracker.push('mlkit', 574, 0.9, 370);
+    expect(locked.stable).toBe(574);
+  });
+
+  it('waits for minSettleMs before cross-locking a transient settling weight', () => {
+    const tracker = createDualEngineTracker({
+      required: 4,
+      mlRequired: 3,
+      minSettleMs: 120,
+      min7SegConfidence: 0.7,
+    });
+
+    // Both engines briefly see 512 while scale is rising -> too soon (< 120ms)
+    expect(tracker.push('7seg', 512, 0.9, 100).stable).toBeNull();
+    expect(tracker.push('mlkit', 512, 0.9, 140).stable).toBeNull();
+
+    // Scale settles on 574 -> locks once 120ms elapsed on 574
+    expect(tracker.push('7seg', 574, 0.92, 200).stable).toBeNull();
+    expect(tracker.push('mlkit', 574, 0.9, 260).stable).toBeNull();
+    const locked = tracker.push('7seg', 574, 0.94, 330);
+    expect(locked.stable).toBe(574);
+    expect(locked.crossConfirmed).toBe(true);
+  });
+
+  it('requires high confidence for 7-seg alone to lock without ML Kit', () => {
+    const tracker = createDualEngineTracker({
+      required: 3,
+      min7SegConfidence: 0.7,
+      minSingle7SegConfidence: 0.82,
+      minSettleMs: 100,
+    });
+
+    // Medium confidence (0.74) does NOT single-lock on its own
+    expect(tracker.push('7seg', 574, 0.74, 100).stable).toBeNull();
+    expect(tracker.push('7seg', 574, 0.74, 160).stable).toBeNull();
+    expect(tracker.push('7seg', 574, 0.74, 240).stable).toBeNull();
+
+    // High confidence (>= 0.82) locks cleanly when ML Kit is absent
+    tracker.reset();
+    expect(tracker.push('7seg', 574, 0.9, 100).stable).toBeNull();
+    expect(tracker.push('7seg', 574, 0.92, 160).stable).toBeNull();
+    const locked = tracker.push('7seg', 574, 0.91, 220);
+    expect(locked.stable).toBe(574);
     expect(locked.crossConfirmed).toBe(false);
   });
 });

@@ -247,21 +247,21 @@ void main(){
   o = vec4(tone(c)*al, al);
 }`;
 
-/** Ground: contact shadow, blue light thrown by the water, faint mirror of the bottle. */
+/** Ground: soft studio contact shadow & subtle lake-teal caustic whisper on warm paper. */
 export const FLOOR_FRAG = `${COMMON}
 in vec3 vL; in vec3 vN;
 uniform float uFill, uTime, uXray;
 out vec4 o;
 void main(){
   vec2 p = vL.xz; float r = length(p);
-  float contact = exp(-pow(max(0.0,r-3.0)/1.05,1.3));
-  float mir = (1.0-smoothstep(2.9,3.75,abs(p.x)))*smoothstep(0.5,3.0,p.y)*exp(-(p.y-3.0)*.20);
-  float pool = exp(-pow(r/5.6,2.0));
+  float contact = exp(-pow(max(0.0,r-2.85)/1.25,1.45));
+  float soft = exp(-pow(r/6.2,2.0));
+  float edge = 1.0-smoothstep(4.2,9.2,r);
+  float shAlpha = clamp((contact*0.34 + soft*0.10)*edge, 0.0, 0.44);
+  vec3 shCol = vec3(0.11, 0.14, 0.13);
   float c = .5+.5*sin(p.x*2.1+sin(p.y*1.7+uTime*.9)*1.6+uTime*.5)*sin(p.y*2.3+sin(p.x*1.9-uTime*.7)*1.4);
-  vec3 glow = vec3(.08,.50,1.0)*pool*(.30+.35*c*c)*uFill*uXray + vec3(.30,.42,.60)*pool*.16;
-  glow += vec3(.75,.85,1.0)*mir*.16 + vec3(.1,.5,1.0)*mir*.22*uFill*uXray;
-  float edge = 1.0-smoothstep(4.0,9.5,r);
-  glow *= (1.0-contact*.75)*edge;
-  float a = clamp(contact*.85*edge + max(glow.r,max(glow.g,glow.b))*.35, 0.0, 1.0);
-  o = vec4(glow, a);
+  vec3 tint = vec3(0.12, 0.48, 0.49) * soft * (0.08 + 0.10*c*c) * uFill * uXray * (1.0 - contact*0.7) * edge;
+  vec3 premul = shCol * shAlpha + tint;
+  float a = clamp(shAlpha + max(tint.r, max(tint.g, tint.b))*0.6, 0.0, 0.55);
+  o = vec4(premul, a);
 }`;

@@ -24,8 +24,8 @@ export function ProgressRing({ size = 260, stroke = 18, pct, planPct, children }
       <Svg width={size} height={size} style={{ position: 'absolute' }}>
         <Defs>
           <LinearGradient id="rg" x1="0" y1="0" x2="1" y2="1">
-            <Stop offset="0" stopColor={over ? C.mint : '#8FD3FF'} />
-            <Stop offset="1" stopColor={over ? '#3CC9A4' : C.waterDeep} />
+            <Stop offset="0" stopColor={over ? C.mint : '#4CB3B8'} />
+            <Stop offset="1" stopColor={over ? C.primary : C.primary} />
           </LinearGradient>
         </Defs>
         <Circle cx={size / 2} cy={size / 2} r={r} stroke={C.soft} strokeWidth={stroke} fill="none" />

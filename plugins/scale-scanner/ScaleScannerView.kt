@@ -28,8 +28,11 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 @SuppressLint("ViewConstructor")
@@ -58,16 +61,36 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   private var roiHeightFrac = 0.86f
   private var roiCenterYFrac = 0.50f
 
-  // High-rate loop: 7-seg decoder runs ~25-30 fps; ML Kit runs concurrently whenever idle
-  private val minFrameIntervalMs = 25L
-  private val minMlIntervalMs = 110L
+  // High-rate loop: coarse-to-fine 7-seg runs ~35-40 fps (< 3 ms); ML Kit runs back-to-back (~35 ms)
+  private val minFrameIntervalMs = 20L
+  private val minMlIntervalMs = 35L
   @Volatile
   private var lastFrameMs = 0L
   @Volatile
   private var lastMlDispatchMs = 0L
   @Volatile
   private var lastExposureAdjustMs = 0L
+  @Volatile
+  private var lastAutoFocusMs = 0L
+  private var lastAfNormX = 0.5f
+  private var lastAfNormY = 0.5f
   private var currentExposureIdx = 0
+
+  // Reusable YUV plane scratch buffers (single-threaded on analysisExecutor -> zero per-frame GC!)
+  private var yBytes = ByteArray(0)
+  private var uBytes = ByteArray(0)
+  private var vBytes = ByteArray(0)
+
+  // Temporal panel tracking: once the LCD is found, subsequent frames crop directly at 1:1 native res!
+  private var trackedUprightRect: FloatArray? = null // [x0, y0, x1, y1] in upright image pixels
+  private var trackedKind: SevenSegDecoder.PanelKind = SevenSegDecoder.PanelKind.FALLBACK
+  private var trackedAtMs = 0L
+  private var trackedMissCount = 0
+
+  // Dual-view ML Kit alternation (independent grayscale vs deskewed stroke-closed binary)
+  private var mlDispatchCounter = 0
+  @Volatile
+  private var lastMlProducedText = true
 
   init {
     addView(previewView)
@@ -104,7 +127,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   }
 
   fun setRoiHeight(h: Float) {
-    roiHeightFrac = h.coerceIn(0.05f, 0.8f)
+    roiHeightFrac = h.coerceIn(0.05f, 1.0f)
   }
 
   fun setRoiCenterY(y: Float) {
@@ -156,7 +179,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
           .build()
           .also { it.surfaceProvider = previewView.surfaceProvider }
 
-        // Higher analysis resolution keeps crisp 7-segment gaps even from 15-30 cm away
+        // 1080p analysis gives native pixel sharpness on small far-away LCD segments
         val resolutionSelector = ResolutionSelector.Builder()
           .setResolutionStrategy(
             ResolutionStrategy(
@@ -186,16 +209,18 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         camera = cam
         isBound = true
         currentExposureIdx = 0
+        trackedUprightRect = null
+        trackedMissCount = 0
 
         applyZoom()
         if (isTorchOn) {
           cam.cameraControl.enableTorch(true)
         }
 
-        // Persistent center AF/AE metering locked to the LCD viewfinder box
+        // Initial center AF/AE lock
         previewView.postDelayed({
           focusAt(previewView.width * 0.5f, previewView.height * roiCenterYFrac)
-        }, 200)
+        }, 180)
       } catch (_: Exception) {
       }
     }, ContextCompat.getMainExecutor(reactContext))
@@ -218,28 +243,47 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         pt,
         FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
       )
-        // Auto-cancel after 4s returns CameraX to smooth continuous autofocus as you move closer/farther
         .setAutoCancelDuration(4, TimeUnit.SECONDS)
         .build()
       cam.cameraControl.startFocusAndMetering(action)
+      lastAutoFocusMs = System.currentTimeMillis()
+      lastAfNormX = (x / previewView.width.toFloat()).coerceIn(0f, 1f)
+      lastAfNormY = (y / previewView.height.toFloat()).coerceIn(0f, 1f)
     } catch (_: Exception) {
     }
   }
 
-  private fun adjustExposureIfClipped(roiP95Luma: Int) {
+  private fun maybeFocusOnPanel(normViewBox: FloatArray, sharpness: Float, now: Long) {
+    if (now - lastAutoFocusMs < 2600L) return
+    val cx = (normViewBox[0] + normViewBox[2]) * 0.5f
+    val cy = (normViewBox[1] + normViewBox[3]) * 0.5f
+    val moved = hypot((cx - lastAfNormX).toDouble(), (cy - lastAfNormY).toDouble()).toFloat()
+    if (moved > 0.16f || sharpness < 14f) {
+      lastAutoFocusMs = now
+      previewView.post {
+        if (previewView.width > 0 && previewView.height > 0) {
+          focusAt(cx * previewView.width, cy * previewView.height)
+        }
+      }
+    }
+  }
+
+  private fun adjustExposureIfClipped(panelP95Luma: Int, panelKind: SevenSegDecoder.PanelKind) {
     val cam = camera ?: return
     val now = System.currentTimeMillis()
-    if (now - lastExposureAdjustMs < 900L) return
+    if (now - lastExposureAdjustMs < 750L) return
     val exp = cam.cameraInfo.exposureState
     if (!exp.isExposureCompensationSupported) return
     val range = exp.exposureCompensationRange
 
     var next = currentExposureIdx
-    if (roiP95Luma >= 246 && currentExposureIdx > max(range.lower, -4)) {
-      // Backlit LCD is blowing out -> step exposure down gently to sharpen dark segments
+    // Only pull down exposure when a backlit/bright LCD panel itself is blowing out
+    if (panelKind != SevenSegDecoder.PanelKind.INVERTED_DARK &&
+      panelP95Luma >= 246 &&
+      currentExposureIdx > max(range.lower, -4)
+    ) {
       next = currentExposureIdx - 1
-    } else if (roiP95Luma < 175 && currentExposureIdx < min(range.upper, 0)) {
-      // Got darker -> nudge back toward 0 EV
+    } else if (panelP95Luma < 170 && currentExposureIdx < min(range.upper, 0)) {
       next = currentExposureIdx + 1
     }
 
@@ -259,143 +303,55 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     camera = null
     isBound = false
     currentExposureIdx = 0
+    trackedUprightRect = null
+    trackedMissCount = 0
   }
 
-  private fun processFrame(imageProxy: ImageProxy) {
-    val now = System.currentTimeMillis()
-    if (!isActive || now - lastFrameMs < minFrameIntervalMs) {
-      imageProxy.close()
-      return
-    }
-    lastFrameMs = now
+  private class YuvSnapshot(
+    val yBytes: ByteArray,
+    val uBytes: ByteArray,
+    val vBytes: ByteArray,
+    val yLen: Int,
+    val uLen: Int,
+    val vLen: Int,
+    val yRowStride: Int,
+    val yPixStride: Int,
+    val uRowStride: Int,
+    val uPixStride: Int,
+    val vRowStride: Int,
+    val vPixStride: Int,
+    val srcW: Int,
+    val srcH: Int,
+    val rot: Int,
+    val uprightW: Int,
+    val uprightH: Int,
+    val visX0: Float,
+    val visY0: Float,
+    val visW: Float,
+    val visH: Float,
+    val roiBoxX0: Float,
+    val roiBoxY0: Float,
+    val roiBoxW: Float,
+    val roiBoxH: Float
+  )
 
-    val wantMl = (now - lastMlDispatchMs >= minMlIntervalMs) && mlBusy.compareAndSet(false, true)
-    val roi = try {
-      extractRoiChannels(imageProxy)
-    } catch (_: Exception) {
-      null
-    } finally {
-      // Immediately release frame so CameraX stays fast and never backs up
-      imageProxy.close()
-    }
-
-    if (roi == null) {
-      if (wantMl) mlBusy.set(false)
-      return
-    }
-
-    // Engine 1: Dedicated ultra-fast 7-segment decoder (< 4 ms)
-    val res = try {
-      SevenSegDecoder.decode(
-        roi.r,
-        roi.b,
-        roi.y,
-        roi.w,
-        roi.h,
-        buildMlKitBitmap = wantMl
-      )
-    } catch (_: Exception) {
-      SevenSegDecoder.DecodeResult(null, 0f, null, 0, 0, roi.w, roi.h, 1f, 0, null, 128)
-    }
-
-    adjustExposureIfClipped(res.roiP95Luma)
-
-    if (!res.text.isNullOrBlank()) {
-      val screenBox = res.normBox?.let { roiToViewBox(roi, it[0], it[1], it[2], it[3]) }
-      emitReading(res.text, "7seg", res.confidence, screenBox)
-    }
-
-    // Engine 2: Upgraded ML Kit OCR on the tightly cropped, stroke-closed LCD bitmap
-    if (wantMl) {
-      val bmp = res.mlKitBitmap
-      if (bmp == null) {
-        mlBusy.set(false)
-        return
-      }
-      lastMlDispatchMs = now
-      val inputImage = InputImage.fromBitmap(bmp, 0)
-      recognizer.process(inputImage)
-        .addOnSuccessListener { visionText ->
-          val (filtered, boxInRoi) = filterTallDigitsWithBox(visionText, res, roi.w, roi.h)
-          if (filtered.isNotBlank()) {
-            val screenBox = boxInRoi?.let { roiToViewBox(roi, it[0], it[1], it[2], it[3]) }
-            emitReading(filtered, "mlkit", 0.85f, screenBox)
-          }
-        }
-        .addOnCompleteListener {
-          bmp.recycle()
-          mlBusy.set(false)
-        }
-    }
-  }
-
-  private fun roiToViewBox(roi: RoiChannels, l: Float, t: Float, r: Float, b: Float): FloatArray {
-    return floatArrayOf(
-      (roi.viewX0 + l * roi.viewW).coerceIn(0f, 1f),
-      (roi.viewY0 + t * roi.viewH).coerceIn(0f, 1f),
-      (roi.viewX0 + r * roi.viewW).coerceIn(0f, 1f),
-      (roi.viewY0 + b * roi.viewH).coerceIn(0f, 1f)
-    )
-  }
-
-  /**
-   * Filters ML Kit elements by bounding-box height so only main LCD digits survive,
-   * and returns the union bounding box mapped back into normalized ROI coordinates.
-   */
-  private fun filterTallDigitsWithBox(
-    result: Text,
-    res: SevenSegDecoder.DecodeResult,
-    roiW: Int,
-    roiH: Int
-  ): Pair<String, FloatArray?> {
-    data class BoxText(val left: Int, val top: Int, val right: Int, val bottom: Int, val height: Int, val text: String)
-    val items = ArrayList<BoxText>()
-    for (block in result.textBlocks) {
-      for (line in block.lines) {
-        for (el in line.elements) {
-          val box = el.boundingBox ?: continue
-          val t = el.text.trim()
-          if (t.isNotEmpty()) {
-            items.add(BoxText(box.left, box.top, box.right, box.bottom, box.height(), t))
-          }
-        }
-      }
-    }
-    if (items.isEmpty()) return result.text to null
-    val maxH = items.maxOf { it.height }
-    val minH = (maxH * 0.52f).toInt()
-    val kept = items.filter { it.height >= minH }.sortedBy { it.left }
-    if (kept.isEmpty()) return result.text to null
-
-    val uL = kept.minOf { it.left }
-    val uT = kept.minOf { it.top }
-    val uR = kept.maxOf { it.right }
-    val uB = kept.maxOf { it.bottom }
-    val s = if (res.mlScale > 0f) res.mlScale else 1f
-    val rx0 = (res.panelX0 + (uL / s) - res.mlPad) / roiW.toFloat()
-    val ry0 = (res.panelY0 + (uT / s) - res.mlPad) / roiH.toFloat()
-    val rx1 = (res.panelX0 + (uR / s) - res.mlPad) / roiW.toFloat()
-    val ry1 = (res.panelY0 + (uB / s) - res.mlPad) / roiH.toFloat()
-    val norm = floatArrayOf(rx0.coerceIn(0f, 1f), ry0.coerceIn(0f, 1f), rx1.coerceIn(0f, 1f), ry1.coerceIn(0f, 1f))
-    return kept.joinToString("") { it.text } to norm
-  }
-
-  private class RoiChannels(
+  private class CropChannels(
     val r: IntArray,
     val b: IntArray,
     val y: IntArray,
     val w: Int,
     val h: Int,
+    val uprightX0: Float,
+    val uprightY0: Float,
+    val uprightW: Float,
+    val uprightH: Float,
     val viewX0: Float,
     val viewY0: Float,
     val viewW: Float,
     val viewH: Float
   )
 
-  /**
-   * Extracts upright Y, R, and B planes strictly inside the viewfinder ROI rectangle.
-   */
-  private fun extractRoiChannels(imageProxy: ImageProxy): RoiChannels? {
+  private fun snapshotYuv(imageProxy: ImageProxy): YuvSnapshot? {
     val planes = imageProxy.planes
     if (planes.size < 3) return null
     val yPlane = planes[0]
@@ -406,17 +362,23 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     val uBuf = uPlane.buffer
     val vBuf = vPlane.buffer
 
-    val yRowStride = yPlane.rowStride
-    val yPixStride = yPlane.pixelStride
-    val uRowStride = uPlane.rowStride
-    val uPixStride = uPlane.pixelStride
-    val vRowStride = vPlane.rowStride
-    val vPixStride = vPlane.pixelStride
+    val yLen = yBuf.remaining()
+    val uLen = uBuf.remaining()
+    val vLen = vBuf.remaining()
+    if (yLen <= 0 || uLen <= 0 || vLen <= 0) return null
+
+    if (yBytes.size < yLen) yBytes = ByteArray(yLen)
+    if (uBytes.size < uLen) uBytes = ByteArray(uLen)
+    if (vBytes.size < vLen) vBytes = ByteArray(vLen)
+
+    // 3 bulk JNI copies instead of 3,000,000 per-pixel ByteBuffer.get() calls!
+    yBuf.get(yBytes, 0, yLen)
+    uBuf.get(uBytes, 0, uLen)
+    vBuf.get(vBytes, 0, vLen)
 
     val srcW = imageProxy.width
     val srcH = imageProxy.height
     val rot = ((imageProxy.imageInfo.rotationDegrees % 360) + 360) % 360
-
     val uprightW = if (rot == 90 || rot == 270) srcH else srcW
     val uprightH = if (rot == 90 || rot == 270) srcW else srcH
 
@@ -448,73 +410,551 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     val boxX0 = (visX0 + visW * 0.5f - boxW * 0.5f).coerceIn(0f, uprightW - boxW)
     val boxY0 = (visY0 + visH * roiCenterYFrac - boxH * 0.5f).coerceIn(0f, uprightH - boxH)
 
-    // Store ROI rect in normalized PreviewView coordinates for exact dynamic overlay tracking
-    val vx0 = ((boxX0 - visX0) / visW).coerceIn(0f, 1f)
-    val vy0 = ((boxY0 - visY0) / visH).coerceIn(0f, 1f)
-    val vw = (boxW / visW).coerceIn(0f, 1f)
-    val vh = (boxH / visH).coerceIn(0f, 1f)
+    return YuvSnapshot(
+      yBytes = yBytes,
+      uBytes = uBytes,
+      vBytes = vBytes,
+      yLen = yLen,
+      uLen = uLen,
+      vLen = vLen,
+      yRowStride = yPlane.rowStride,
+      yPixStride = yPlane.pixelStride,
+      uRowStride = uPlane.rowStride,
+      uPixStride = uPlane.pixelStride,
+      vRowStride = vPlane.rowStride,
+      vPixStride = vPlane.pixelStride,
+      srcW = srcW,
+      srcH = srcH,
+      rot = rot,
+      uprightW = uprightW,
+      uprightH = uprightH,
+      visX0 = visX0,
+      visY0 = visY0,
+      visW = visW,
+      visH = visH,
+      roiBoxX0 = boxX0,
+      roiBoxY0 = boxY0,
+      roiBoxW = boxW,
+      roiBoxH = boxH
+    )
+  }
 
-    // Up to 840px wide when scanning full-screen keeps even small far-away LCDs razor sharp
-    val targetW = min(840, boxW.roundToInt()).coerceAtLeast(160)
-    val scale = targetW.toFloat() / boxW
-    val targetH = (boxH * scale).roundToInt().coerceAtLeast(80)
+  /**
+   * Extracts an arbitrary upright rectangle from [snap] into RGB/Y arrays at target width <= [maxTargetW].
+   */
+  private fun extractCrop(
+    snap: YuvSnapshot,
+    boxX0: Float,
+    boxY0: Float,
+    boxW: Float,
+    boxH: Float,
+    maxTargetW: Int
+  ): CropChannels {
+    val cx0 = boxX0.coerceIn(0f, (snap.uprightW - 16).toFloat())
+    val cy0 = boxY0.coerceIn(0f, (snap.uprightH - 16).toFloat())
+    val cw = boxW.coerceIn(16f, snap.uprightW - cx0)
+    val ch = boxH.coerceIn(16f, snap.uprightH - cy0)
+
+    val targetW = min(maxTargetW, cw.roundToInt()).coerceAtLeast(32)
+    val scale = targetW.toFloat() / cw
+    val targetH = (ch * scale).roundToInt().coerceAtLeast(24)
+    val invScale = 1f / scale
 
     val total = targetW * targetH
     val rOut = IntArray(total)
     val bOut = IntArray(total)
     val yOut = IntArray(total)
 
-    val yLim = yBuf.limit()
-    val uLim = uBuf.limit()
-    val vLim = vBuf.limit()
+    val yArr = snap.yBytes
+    val uArr = snap.uBytes
+    val vArr = snap.vBytes
+    val yLim = snap.yLen
+    val uLim = snap.uLen
+    val vLim = snap.vLen
+    val yRS = snap.yRowStride
+    val yPS = snap.yPixStride
+    val uRS = snap.uRowStride
+    val uPS = snap.uPixStride
+    val vRS = snap.vRowStride
+    val vPS = snap.vPixStride
+    val srcW = snap.srcW
+    val srcH = snap.srcH
+    val rot = snap.rot
+    val upWMax = snap.uprightW - 1
+    val upHMax = snap.uprightH - 1
+
+    // Precompute upright X coords once instead of dividing inside inner pixel loop
+    val uxTable = IntArray(targetW) { dx -> (cx0 + dx * invScale).toInt().coerceIn(0, upWMax) }
 
     for (dy in 0 until targetH) {
-      val uy = (boxY0 + dy / scale).toInt().coerceIn(0, uprightH - 1)
+      val uy = (cy0 + dy * invScale).toInt().coerceIn(0, upHMax)
       val rowOff = dy * targetW
-      for (dx in 0 until targetW) {
-        val ux = (boxX0 + dx / scale).toInt().coerceIn(0, uprightW - 1)
-        val sx: Int
-        val sy: Int
-        when (rot) {
-          90 -> {
-            sx = uy
-            sy = srcH - 1 - ux
-          }
-          180 -> {
-            sx = srcW - 1 - ux
-            sy = srcH - 1 - uy
-          }
-          270 -> {
-            sx = srcW - 1 - uy
-            sy = ux
-          }
-          else -> {
-            sx = ux
-            sy = uy
+      when (rot) {
+        90 -> {
+          val sx = uy
+          val uvx = sx shr 1
+          for (dx in 0 until targetW) {
+            val sy = srcH - 1 - uxTable[dx]
+            val yIdx = sy * yRS + sx * yPS
+            val uvy = sy shr 1
+            val uIdx = uvy * uRS + uvx * uPS
+            val vIdx = uvy * vRS + uvx * vPS
+            val yVal = if (yIdx in 0 until yLim) yArr[yIdx].toInt() and 0xFF else 128
+            val uVal = if (uIdx in 0 until uLim) (uArr[uIdx].toInt() and 0xFF) - 128 else 0
+            val vVal = if (vIdx in 0 until vLim) (vArr[vIdx].toInt() and 0xFF) - 128 else 0
+            val dst = rowOff + dx
+            yOut[dst] = yVal
+            rOut[dst] = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
+            bOut[dst] = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
           }
         }
-        val yIdx = sy * yRowStride + sx * yPixStride
-        val uvx = sx shr 1
-        val uvy = sy shr 1
-        val uIdx = uvy * uRowStride + uvx * uPixStride
-        val vIdx = uvy * vRowStride + uvx * vPixStride
-
-        val yVal = if (yIdx in 0 until yLim) yBuf.get(yIdx).toInt() and 0xFF else 128
-        val uVal = if (uIdx in 0 until uLim) (uBuf.get(uIdx).toInt() and 0xFF) - 128 else 0
-        val vVal = if (vIdx in 0 until vLim) (vBuf.get(vIdx).toInt() and 0xFF) - 128 else 0
-
-        // Fast integer YUV -> R, B (avoids float overhead)
-        val rVal = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
-        val bVal = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
-
-        val dst = rowOff + dx
-        yOut[dst] = yVal
-        rOut[dst] = rVal
-        bOut[dst] = bVal
+        270 -> {
+          val sx = srcW - 1 - uy
+          val uvx = sx shr 1
+          for (dx in 0 until targetW) {
+            val sy = uxTable[dx]
+            val yIdx = sy * yRS + sx * yPS
+            val uvy = sy shr 1
+            val uIdx = uvy * uRS + uvx * uPS
+            val vIdx = uvy * vRS + uvx * vPS
+            val yVal = if (yIdx in 0 until yLim) yArr[yIdx].toInt() and 0xFF else 128
+            val uVal = if (uIdx in 0 until uLim) (uArr[uIdx].toInt() and 0xFF) - 128 else 0
+            val vVal = if (vIdx in 0 until vLim) (vArr[vIdx].toInt() and 0xFF) - 128 else 0
+            val dst = rowOff + dx
+            yOut[dst] = yVal
+            rOut[dst] = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
+            bOut[dst] = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
+          }
+        }
+        180 -> {
+          val sy = srcH - 1 - uy
+          val uvy = sy shr 1
+          val yRow = sy * yRS
+          val uRow = uvy * uRS
+          val vRow = uvy * vRS
+          for (dx in 0 until targetW) {
+            val sx = srcW - 1 - uxTable[dx]
+            val uvx = sx shr 1
+            val yIdx = yRow + sx * yPS
+            val uIdx = uRow + uvx * uPS
+            val vIdx = vRow + uvx * vPS
+            val yVal = if (yIdx in 0 until yLim) yArr[yIdx].toInt() and 0xFF else 128
+            val uVal = if (uIdx in 0 until uLim) (uArr[uIdx].toInt() and 0xFF) - 128 else 0
+            val vVal = if (vIdx in 0 until vLim) (vArr[vIdx].toInt() and 0xFF) - 128 else 0
+            val dst = rowOff + dx
+            yOut[dst] = yVal
+            rOut[dst] = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
+            bOut[dst] = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
+          }
+        }
+        else -> {
+          val sy = uy
+          val uvy = sy shr 1
+          val yRow = sy * yRS
+          val uRow = uvy * uRS
+          val vRow = uvy * vRS
+          for (dx in 0 until targetW) {
+            val sx = uxTable[dx]
+            val uvx = sx shr 1
+            val yIdx = yRow + sx * yPS
+            val uIdx = uRow + uvx * uPS
+            val vIdx = vRow + uvx * vPS
+            val yVal = if (yIdx in 0 until yLim) yArr[yIdx].toInt() and 0xFF else 128
+            val uVal = if (uIdx in 0 until uLim) (uArr[uIdx].toInt() and 0xFF) - 128 else 0
+            val vVal = if (vIdx in 0 until vLim) (vArr[vIdx].toInt() and 0xFF) - 128 else 0
+            val dst = rowOff + dx
+            yOut[dst] = yVal
+            rOut[dst] = (yVal + ((1436 * vVal) shr 10)).coerceIn(0, 255)
+            bOut[dst] = (yVal + ((1814 * uVal) shr 10)).coerceIn(0, 255)
+          }
+        }
       }
     }
 
-    return RoiChannels(rOut, bOut, yOut, targetW, targetH, vx0, vy0, vw, vh)
+    val vx0 = ((cx0 - snap.visX0) / snap.visW).coerceIn(0f, 1f)
+    val vy0 = ((cy0 - snap.visY0) / snap.visH).coerceIn(0f, 1f)
+    val vw = (cw / snap.visW).coerceIn(0f, 1f)
+    val vh = (ch / snap.visH).coerceIn(0f, 1f)
+    return CropChannels(rOut, bOut, yOut, targetW, targetH, cx0, cy0, cw, ch, vx0, vy0, vw, vh)
+  }
+
+  private fun processFrame(imageProxy: ImageProxy) {
+    val now = System.currentTimeMillis()
+    if (!isActive || now - lastFrameMs < minFrameIntervalMs) {
+      imageProxy.close()
+      return
+    }
+    lastFrameMs = now
+
+    val wantMl = (now - lastMlDispatchMs >= minMlIntervalMs) && mlBusy.compareAndSet(false, true)
+    val snap = try {
+      snapshotYuv(imageProxy)
+    } catch (_: Exception) {
+      null
+    } finally {
+      // Release ImageProxy immediately right after the 3 bulk memcpy calls
+      imageProxy.close()
+    }
+
+    if (snap == null) {
+      if (wantMl) mlBusy.set(false)
+      return
+    }
+
+    val mlMode = if (!wantMl) {
+      SevenSegDecoder.MlBitmapMode.NONE
+    } else {
+      // Alternate independent grayscale & deskewed stroke-closed binary for maximum accuracy + coverage.
+      // If the previous ML Kit call returned empty, flip mode immediately on the very next frame!
+      val idx = mlDispatchCounter++
+      val useGray = if (!lastMlProducedText) (idx % 2 == 1) else (idx % 2 == 0)
+      if (useGray) SevenSegDecoder.MlBitmapMode.GRAYSCALE else SevenSegDecoder.MlBitmapMode.CLOSED_BINARY
+    }
+
+    var fineCrop: CropChannels? = null
+    var res: SevenSegDecoder.DecodeResult? = null
+
+    // Fast path: temporal panel tracking directly at 1:1 native resolution (< 2 ms)
+    val tracked = trackedUprightRect
+    if (tracked != null && now - trackedAtMs <= 550L) {
+      val tw = tracked[2] - tracked[0]
+      val th = tracked[3] - tracked[1]
+      val padX = max(18f, tw * 0.16f)
+      val padY = max(16f, th * 0.26f)
+      val crop = extractCrop(
+        snap,
+        tracked[0] - padX,
+        tracked[1] - padY,
+        tw + padX * 2f,
+        th + padY * 2f,
+        maxTargetW = 600
+      )
+      val decoded = safeDecode(crop, mlMode, trackedKind)
+      if (!decoded.text.isNullOrBlank() || (decoded.panelKind == trackedKind && decoded.sharpness >= 12f)) {
+        fineCrop = crop
+        res = decoded
+        trackedMissCount = 0
+        if (!decoded.text.isNullOrBlank()) {
+          updateTrackedPanel(crop, decoded, now)
+        }
+      } else {
+        decoded.mlKitBitmap?.recycle()
+        trackedMissCount++
+        if (trackedMissCount >= 2) {
+          trackedUprightRect = null
+          trackedMissCount = 0
+        }
+      }
+    }
+
+    // Stage 1 -> Stage 2 coarse-to-fine scan when not locked onto a tracked panel
+    if (res == null || fineCrop == null) {
+      val coarse = extractCrop(
+        snap,
+        snap.roiBoxX0,
+        snap.roiBoxY0,
+        snap.roiBoxW,
+        snap.roiBoxH,
+        maxTargetW = 280
+      )
+      val panelRect = try {
+        SevenSegDecoder.locatePanel(coarse.r, coarse.b, coarse.y, coarse.w, coarse.h)
+      } catch (_: Exception) {
+        null
+      }
+
+      if (panelRect != null) {
+        val sx = coarse.uprightW / coarse.w.toFloat()
+        val sy = coarse.uprightH / coarse.h.toFloat()
+        val px0 = coarse.uprightX0 + panelRect.x0 * sx
+        val py0 = coarse.uprightY0 + panelRect.y0 * sy
+        val pw = panelRect.w * sx
+        val ph = panelRect.h * sy
+        val padX = max(16f, pw * 0.10f)
+        val padY = max(14f, ph * 0.20f)
+
+        val crop = extractCrop(
+          snap,
+          px0 - padX,
+          py0 - padY,
+          pw + padX * 2f,
+          ph + padY * 2f,
+          maxTargetW = 600
+        )
+        val decoded = safeDecode(crop, mlMode, panelRect.kind)
+        fineCrop = crop
+        res = decoded
+        updateTrackedPanel(crop, decoded, now)
+      } else {
+        // No obvious LCD panel found yet: feed a crisp center band to ML Kit so ANY unusual scale is still read
+        val centerH = snap.roiBoxH * 0.56f
+        val centerY = snap.roiBoxY0 + (snap.roiBoxH - centerH) * 0.5f
+        val crop = extractCrop(
+          snap,
+          snap.roiBoxX0,
+          centerY,
+          snap.roiBoxW,
+          centerH,
+          maxTargetW = 540
+        )
+        val fallbackMode = if (wantMl) SevenSegDecoder.MlBitmapMode.GRAYSCALE else SevenSegDecoder.MlBitmapMode.NONE
+        fineCrop = crop
+        res = safeDecode(crop, fallbackMode, null)
+      }
+    }
+
+    val activeCrop = fineCrop ?: run {
+      if (wantMl) mlBusy.set(false)
+      return
+    }
+    val activeRes = res ?: run {
+      if (wantMl) mlBusy.set(false)
+      return
+    }
+    adjustExposureIfClipped(activeRes.panelP95Luma, activeRes.panelKind)
+
+    // Skip emitting severely motion-blurred 7-seg guesses
+    if (!activeRes.text.isNullOrBlank() && activeRes.sharpness >= 7.5f) {
+      val screenBox = activeRes.normBox?.let { cropToViewBox(activeCrop, it[0], it[1], it[2], it[3]) }
+      if (screenBox != null) {
+        maybeFocusOnPanel(screenBox, activeRes.sharpness, now)
+      }
+      emitReading(activeRes.text, "7seg", activeRes.confidence, screenBox)
+    }
+
+    // Engine 2: Async ML Kit OCR on the crisp cropped bitmap
+    if (wantMl) {
+      val bmp = activeRes.mlKitBitmap
+      if (bmp == null) {
+        mlBusy.set(false)
+        return
+      }
+      lastMlDispatchMs = now
+      val inputImage = InputImage.fromBitmap(bmp, 0)
+      recognizer.process(inputImage)
+        .addOnSuccessListener { visionText ->
+          val (filtered, conf, boxInCrop) = filterBestNumericLineWithBox(visionText, activeRes, activeCrop.w, activeCrop.h)
+          lastMlProducedText = filtered.isNotBlank()
+          if (filtered.isNotBlank()) {
+            val screenBox = boxInCrop?.let { cropToViewBox(activeCrop, it[0], it[1], it[2], it[3]) }
+            emitReading(filtered, "mlkit", conf, screenBox)
+          }
+        }
+        .addOnFailureListener {
+          lastMlProducedText = false
+        }
+        .addOnCompleteListener {
+          bmp.recycle()
+          mlBusy.set(false)
+        }
+    }
+  }
+
+  private fun safeDecode(
+    crop: CropChannels,
+    mlMode: SevenSegDecoder.MlBitmapMode,
+    hintKind: SevenSegDecoder.PanelKind?
+  ): SevenSegDecoder.DecodeResult {
+    return try {
+      SevenSegDecoder.decode(
+        crop.r,
+        crop.b,
+        crop.y,
+        crop.w,
+        crop.h,
+        mlMode = mlMode,
+        panelHintKind = hintKind
+      )
+    } catch (_: Exception) {
+      SevenSegDecoder.DecodeResult(
+        null, 0f, null, 0, 0, crop.w, crop.h,
+        SevenSegDecoder.PanelKind.FALLBACK, 1f, 0, null, 128, 0f
+      )
+    }
+  }
+
+  private fun updateTrackedPanel(crop: CropChannels, res: SevenSegDecoder.DecodeResult, now: Long) {
+    if (res.panelKind == SevenSegDecoder.PanelKind.FALLBACK) return
+    val sx = crop.uprightW / crop.w.toFloat()
+    val sy = crop.uprightH / crop.h.toFloat()
+    val nx0 = crop.uprightX0 + res.panelX0 * sx
+    val ny0 = crop.uprightY0 + res.panelY0 * sy
+    val nx1 = nx0 + res.panelW * sx
+    val ny1 = ny0 + res.panelH * sy
+    if (nx1 - nx0 < 24f || ny1 - ny0 < 14f) return
+
+    val prev = trackedUprightRect
+    trackedUprightRect = if (prev != null && now - trackedAtMs < 400L) {
+      // Exponential smoothing prevents jitter while tracking hand motion smoothly
+      floatArrayOf(
+        prev[0] * 0.35f + nx0 * 0.65f,
+        prev[1] * 0.35f + ny0 * 0.65f,
+        prev[2] * 0.35f + nx1 * 0.65f,
+        prev[3] * 0.35f + ny1 * 0.65f
+      )
+    } else {
+      floatArrayOf(nx0, ny0, nx1, ny1)
+    }
+    trackedKind = res.panelKind
+    trackedAtMs = now
+  }
+
+  private fun cropToViewBox(crop: CropChannels, l: Float, t: Float, r: Float, b: Float): FloatArray {
+    return floatArrayOf(
+      (crop.viewX0 + l * crop.viewW).coerceIn(0f, 1f),
+      (crop.viewY0 + t * crop.viewH).coerceIn(0f, 1f),
+      (crop.viewX0 + r * crop.viewW).coerceIn(0f, 1f),
+      (crop.viewY0 + b * crop.viewH).coerceIn(0f, 1f)
+    )
+  }
+
+  private data class MlLineResult(val text: String, val confidence: Float, val boxInCrop: FloatArray?)
+
+  /**
+   * Groups ML Kit elements into horizontal lines, rejects brand/unit/spec lines,
+   * selects the single tallest numeric line, and maps ONLY its numeric elements' bounding box back.
+   */
+  private fun filterBestNumericLineWithBox(
+    result: Text,
+    res: SevenSegDecoder.DecodeResult,
+    cropW: Int,
+    cropH: Int
+  ): MlLineResult {
+    data class BoxEl(
+      val left: Int,
+      val top: Int,
+      val right: Int,
+      val bottom: Int,
+      val height: Int,
+      val text: String
+    ) {
+      val cy get() = (top + bottom) * 0.5f
+    }
+
+    val allEls = ArrayList<BoxEl>()
+    for (block in result.textBlocks) {
+      for (line in block.lines) {
+        for (el in line.elements) {
+          val box = el.boundingBox ?: continue
+          val t = el.text.trim()
+          if (t.isNotEmpty()) {
+            allEls.add(BoxEl(box.left, box.top, box.right, box.bottom, max(1, box.height()), t))
+          }
+        }
+      }
+    }
+    if (allEls.isEmpty()) return MlLineResult("", 0f, null)
+
+    // Cluster elements into horizontal rows by vertical center overlap
+    val sortedByY = allEls.sortedBy { it.cy }
+    val rows = ArrayList<MutableList<BoxEl>>()
+    for (el in sortedByY) {
+      var placed = false
+      for (row in rows) {
+        val refCy = row.map { it.cy }.average().toFloat()
+        val refH = row.maxOf { it.height }.toFloat()
+        if (abs(el.cy - refCy) <= max(refH, el.height.toFloat()) * 0.52f) {
+          row.add(el)
+          placed = true
+          break
+        }
+      }
+      if (!placed) rows.add(mutableListOf(el))
+    }
+
+    val specWords = Regex("(?i)\\b(max|min|unit|tare|zero|pcs|simplus|tanita|dretec|hario|timemore|d=)\\b")
+    var bestText = ""
+    var bestConf = 0f
+    var bestEls: List<BoxEl>? = null
+    var bestScore = -1f
+
+    for (row in rows) {
+      row.sortBy { it.left }
+      val rowFull = row.joinToString(" ") { it.text }
+      if (specWords.containsMatchIn(rowFull) && rowFull.contains('/')) continue
+
+      val numericEls = row.filter { el -> el.text.any { it.isDigit() } }
+      if (numericEls.isEmpty()) continue
+
+      val maxH = numericEls.maxOf { it.height }
+      val minH = (maxH * 0.48f).toInt()
+
+      // Keep main-height numeric/digit-like elements plus decimal dots near baseline
+      val kept = ArrayList<BoxEl>(row.size)
+      for (el in row) {
+        val t = el.text
+        val isUnit = t.equals("g", true) || t.equals("gr", true) || t.equals("oz", true) ||
+          t.equals("ml", true) || t.equals("lb", true) || t.equals("kg", true) || t.equals("tare", true)
+        if (isUnit) continue
+        val isDot = (t == "." || t == ",") && el.bottom >= numericEls.maxOf { it.bottom } - maxH * 0.35f
+        val isMinus = t == "-" && el.cy in (numericEls.minOf { it.top }.toFloat())..(numericEls.maxOf { it.bottom }.toFloat())
+        if (isDot || isMinus || (el.height >= minH && hasNumericChars(t))) {
+          kept.add(el)
+        }
+      }
+      if (kept.isEmpty()) continue
+
+      // Join adjacent elements only if they are spatially close (same number), else space-separate
+      val sb = StringBuilder()
+      for (i in kept.indices) {
+        if (i > 0) {
+          val prev = kept[i - 1]
+          val cur = kept[i]
+          val gap = cur.left - prev.right
+          val isTightPunct = cur.text == "." || cur.text == "," || prev.text == "." || prev.text == "," || prev.text == "-"
+          if (!isTightPunct && gap > maxH * 0.52f) {
+            sb.append(' ')
+          }
+        }
+        sb.append(kept[i].text)
+      }
+      val candidate = sb.toString().trim()
+      val digitCount = candidate.count { it.isDigit() }
+      if (digitCount == 0) continue
+
+      val nonSpaceLen = candidate.count { !it.isWhitespace() && it != '.' && it != ',' && it != '-' }
+      val digitRatio = if (nonSpaceLen > 0) digitCount.toFloat() / nonSpaceLen.toFloat() else 0f
+      if (digitRatio < 0.5f) continue
+
+      val medH = kept.map { it.height }.sorted()[kept.size / 2].toFloat()
+      val pureBonus = if (digitRatio >= 0.99f) 1.35f else 0.85f
+      val score = medH.pow(1.4f) * digitRatio * pureBonus * min(1.3f, 0.85f + digitCount * 0.12f)
+      if (score > bestScore) {
+        bestScore = score
+        bestText = candidate
+        bestConf = if (digitRatio >= 0.99f) 0.90f else 0.78f
+        bestEls = kept
+      }
+    }
+
+    val chosen = bestEls ?: return MlLineResult("", 0f, null)
+    val uL = chosen.minOf { it.left }
+    val uT = chosen.minOf { it.top }
+    val uR = chosen.maxOf { it.right }
+    val uB = chosen.maxOf { it.bottom }
+    val s = if (res.mlScale > 0f) res.mlScale else 1f
+    val rx0 = (res.panelX0 + (uL / s) - res.mlPad) / cropW.toFloat()
+    val ry0 = (res.panelY0 + (uT / s) - res.mlPad) / cropH.toFloat()
+    val rx1 = (res.panelX0 + (uR / s) - res.mlPad) / cropW.toFloat()
+    val ry1 = (res.panelY0 + (uB / s) - res.mlPad) / cropH.toFloat()
+    val norm = floatArrayOf(
+      rx0.coerceIn(0f, 1f),
+      ry0.coerceIn(0f, 1f),
+      rx1.coerceIn(0f, 1f),
+      ry1.coerceIn(0f, 1f)
+    )
+    return MlLineResult(bestText, bestConf, norm)
+  }
+
+  private fun hasNumericChars(s: String): Boolean {
+    for (ch in s) {
+      if (ch.isDigit() || ch == '.' || ch == ',' || ch == '-' ||
+        ch == 'O' || ch == 'o' || ch == 'I' || ch == 'l' || ch == 'S' || ch == 'B' || ch == 'Z'
+      ) {
+        return true
+      }
+    }
+    return false
   }
 
   private fun emitReading(text: String, source: String, confidence: Float, box: FloatArray?) {

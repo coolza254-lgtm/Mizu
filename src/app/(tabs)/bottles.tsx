@@ -89,7 +89,12 @@ export default function BottleScreen() {
                 <Divider />
                 <Spec label="ดื่มจากกระบอกนี้รวม" value={`${(info.sum.drunk / 1000).toFixed(1)} ลิตร · เติม ${info.sum.fills} ครั้ง`} />
               </Card>
-              <PrimaryButton label="ชั่งตั้งค่ากระบอกใหม่" color={C.raised} onPress={() => router.push({ pathname: '/bottle-edit', params: { id: String(b.id) } })} />
+              <PrimaryButton
+                label="ชั่งตั้งค่ากระบอกใหม่"
+                color={C.soft}
+                textColor={C.primary}
+                onPress={() => router.push({ pathname: '/bottle-edit', params: { id: String(b.id) } })}
+              />
               <Txt v="sub" style={{ marginTop: 4 }}>
                 บันทึกวันนี้
               </Txt>
