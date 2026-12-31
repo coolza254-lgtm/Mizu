@@ -7,9 +7,10 @@ import { SPEC } from '../../bottle3d/profile';
 import { capacityMl, fillFraction, lastsUntil, refillsNeeded, remainingMl, targetWeightAfter } from '../../domain/intake';
 import { fmtClock, fmtTime } from '../../domain/time';
 import { adviceNow, currentBottle, todayPlan, useApp } from '../../store/useApp';
+import { useUpdateStore } from '../../services/updateStore';
 import { UndoBar } from '../../ui/components/Bits';
 import { CountText } from '../../ui/components/CountText';
-import { IconCamera, IconFill, IconScale } from '../../ui/components/Icons';
+import { IconCamera, IconClose, IconFill, IconScale } from '../../ui/components/Icons';
 import { Jelly } from '../../ui/components/Jelly';
 import { LevelMarker } from '../../ui/components/LevelMarker';
 import { isNativeScaleScannerAvailable } from '../../ui/components/NativeScaleScanner';
@@ -27,6 +28,10 @@ export default function Home() {
   const scroll = useScrolling();
   const { width, height: winH } = useWindowDimensions();
   const [now, setNow] = useState(Date.now());
+  const updateAvailable = useUpdateStore((u) => u.available);
+  const updateDismissed = useUpdateStore((u) => u.dismissed);
+  const openUpdateModal = useUpdateStore((u) => u.openModal);
+  const dismissUpdateBanner = useUpdateStore((u) => u.dismissBanner);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(t);
@@ -90,6 +95,19 @@ export default function Home() {
   return (
     <Screen>
       <ScrollView {...scroll.handlers} contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+        {/* ---------- Optional Quiet In-App Update Strip ---------- */}
+        {updateAvailable && !updateDismissed && (
+          <View style={styles.updateWrap}>
+            <Jelly onPress={openUpdateModal} style={styles.updatePill} haptic="light">
+              <View style={styles.updateDot} />
+              <Txt style={styles.updateText}>มีอัปเดต v{updateAvailable.latest} · แตะเพื่ออัปเดตในแอป</Txt>
+            </Jelly>
+            <Jelly onPress={dismissUpdateBanner} style={styles.updateClose} haptic="light">
+              <IconClose size={14} color={C.sub} />
+            </Jelly>
+          </View>
+        )}
+
         {/* ---------- 1. Quiet Editorial Date & Status ---------- */}
         <View style={styles.topRow}>
           <Txt style={styles.dateText}>
@@ -294,6 +312,42 @@ export default function Home() {
 const styles = StyleSheet.create({
   scroll: {
     paddingBottom: 24,
+  },
+  updateWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 22,
+    paddingTop: 10,
+    gap: 8,
+  },
+  updatePill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 13,
+    height: 36,
+    borderRadius: R.pill,
+    backgroundColor: C.primarySoft,
+  },
+  updateDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: C.primary,
+  },
+  updateText: {
+    fontFamily: F.semi,
+    fontSize: 12.5,
+    color: C.primary,
+  },
+  updateClose: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: C.soft,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   topRow: {
     flexDirection: 'row',

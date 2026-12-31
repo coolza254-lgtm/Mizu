@@ -7,8 +7,10 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect, useState } from 'react';
 import { AppState, View } from 'react-native';
 import { configureNotifications, handleAction, rescheduleAll } from '../services/notifications';
+import { useUpdateStore } from '../services/updateStore';
 import { setRescheduleHook, useApp } from '../store/useApp';
 import { isNativeScaleScannerAvailable } from '../ui/components/NativeScaleScanner';
+import { UpdateModal } from '../ui/components/UpdateModal';
 import { FxLayer } from '../ui/fx/FxLayer';
 import { C } from '../ui/theme';
 
@@ -27,13 +29,20 @@ export default function RootLayout() {
     useApp.getState().init();
     configureNotifications().then(() => rescheduleAll());
     setBooted(true);
+    const updateTimer = setTimeout(() => {
+      useUpdateStore.getState().checkQuietly();
+    }, 2000);
     const sub = AppState.addEventListener('change', (st) => {
       if (st === 'active') {
         useApp.getState().refresh();
         rescheduleAll();
+        useUpdateStore.getState().resumeAfterPermission();
       }
     });
-    return () => sub.remove();
+    return () => {
+      clearTimeout(updateTimer);
+      sub.remove();
+    };
   }, []);
 
   useEffect(() => {
@@ -64,6 +73,7 @@ export default function RootLayout() {
         <Stack.Screen name="onboarding" options={{ gestureEnabled: false, animation: 'fade' }} />
       </Stack>
       <FxLayer />
+      <UpdateModal />
     </View>
   );
 }

@@ -6,7 +6,8 @@ import { fmtClock, fmtTime } from '../../domain/time';
 import type { ReminderLevel } from '../../domain/types';
 import { canUndoClear, clearHistoryWithBackup, exportBackup, importBackup, undoClear } from '../../services/backup';
 import { ensurePermission, getNextReminder, rescheduleAll, sendTestNotification } from '../../services/notifications';
-import { checkForUpdates, getCurrentVersion, openUpdateDownload } from '../../services/updater';
+import { getCurrentVersion } from '../../services/updater';
+import { useUpdateStore } from '../../services/updateStore';
 import { useApp } from '../../store/useApp';
 import { Card, Chip, Divider, Row, Segmented, Stepper, Toggle } from '../../ui/components/Bits';
 import { Screen } from '../../ui/components/Screen';
@@ -31,7 +32,8 @@ export default function SettingsScreen() {
   const s = st.settings;
   const set = st.setSettings;
   const [next, setNext] = useState<ReminderItem | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const checkingUpdate = useUpdateStore((u) => u.checking);
+  const checkManually = useUpdateStore((u) => u.checkManually);
   useEffect(() => {
     const t = setTimeout(() => setNext(getNextReminder()), 600);
     return () => clearTimeout(t);
@@ -39,24 +41,10 @@ export default function SettingsScreen() {
 
   const handleCheckUpdate = async () => {
     if (checkingUpdate) return;
-    setCheckingUpdate(true);
-    const info = await checkForUpdates();
-    setCheckingUpdate(false);
-    if (info.status === 'available') {
-      Alert.alert(
-        `พบเวอร์ชันใหม่ v${info.latest}`,
-        info.notes ? `${info.notes}\n\nเวอร์ชันปัจจุบัน: v${info.current}` : `เวอร์ชันปัจจุบัน: v${info.current}\nแตะดาวน์โหลดเพื่อติดตั้งทับของเดิมได้เลย`,
-        [
-          { text: 'ไว้ทีหลัง', style: 'cancel' },
-          {
-            text: info.isApk ? 'ดาวน์โหลด APK' : 'เปิดหน้า Release',
-            onPress: () => openUpdateDownload(info.downloadUrl).catch((e) => Alert.alert('เปิดลิงก์ไม่สำเร็จ', String(e))),
-          },
-        ]
-      );
-    } else if (info.status === 'up-to-date') {
+    const info = await checkManually();
+    if (info.status === 'up-to-date') {
       Alert.alert('เป็นเวอร์ชันล่าสุดแล้ว', `Mizu v${info.current}`);
-    } else {
+    } else if (info.status === 'error') {
       Alert.alert('ตรวจหาอัปเดตไม่สำเร็จ', info.message);
     }
   };
