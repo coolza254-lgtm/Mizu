@@ -1,0 +1,262 @@
+import { router } from 'expo-router';
+import { useMemo, useState } from 'react';
+import { Alert, ScrollView, useWindowDimensions, View } from 'react-native';
+import Svg, { Line, Rect, Text as SvgText } from 'react-native-svg';
+import * as repo from '../../db/repo';
+import { computeGoal } from '../../domain/goal';
+import { fracAt, makeCurve } from '../../domain/planner';
+import { dailyTotals, hourlyTotals, lastNDays, peakHour, streak } from '../../domain/stats';
+import { DAY, fmtTime, logicalDayKey, logicalDayStart } from '../../domain/time';
+import type { Intake } from '../../domain/types';
+import { useApp } from '../../store/useApp';
+import { Card, Segmented } from '../../ui/components/Bits';
+import { IconChevron } from '../../ui/components/Icons';
+import { Jelly } from '../../ui/components/Jelly';
+import { Screen } from '../../ui/components/Screen';
+import { Txt } from '../../ui/components/Txt';
+import { C, card, F, R } from '../../ui/theme';
+
+type Range = 'day' | 'week' | 'month';
+const TH_DOW = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
+
+function Tile({ label, value, unit }: { label: string; value: string; unit?: string }) {
+  return (
+    <View style={{ flexBasis: '47%', flexGrow: 1, ...card, borderRadius: R.md, padding: 14 }}>
+      <Txt v="sub">{label}</Txt>
+      <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 4 }}>
+        <Txt style={{ fontFamily: F.num, fontSize: 24, color: C.text }}>{value}</Txt>
+        {unit ? <Txt v="sub">{unit}</Txt> : null}
+      </View>
+    </View>
+  );
+}
+
+export default function Stats() {
+  const st = useApp();
+  const { width } = useWindowDimensions();
+  const [range, setRange] = useState<Range>('day');
+  const [offset, setOffset] = useState(0); // days back for day view
+  const s = st.settings;
+  const now = Date.now();
+  const chartW = width - 72;
+
+  const data = useMemo(() => {
+    const todayStart = logicalDayStart(now, s.dayStartHour);
+    const from = todayStart - 31 * DAY;
+    const intakes = repo.intakesBetween(from, todayStart + DAY);
+    const goals = repo.goalSnapshots();
+    const defaultGoal = computeGoal(s);
+    const goalFor = (k: string) => goals.get(k) ?? defaultGoal;
+    return { intakes, goals, goalFor, totals: dailyTotals(intakes, s.dayStartHour), todayStart };
+  }, [st.dataVersion]);
+
+  const bottleName = (id: number | null) => st.bottles.find((b) => b.id === id)?.name ?? '';
+
+  // ---------- day ----------
+  const dayStart = data.todayStart - offset * DAY;
+  const dayKey = logicalDayKey(dayStart + 1, s.dayStartHour);
+  const dayIntakes = data.intakes.filter((i) => i.at >= dayStart && i.at < dayStart + DAY);
+  const dayTotal = dayIntakes.reduce((a, i) => a + i.ml, 0);
+  const dayGoal = offset === 0 ? st.goal : data.goalFor(dayKey);
+  const hours = hourlyTotals(dayIntakes, dayStart);
+  const curve = makeCurve(dayStart + 6 * 3600_000, s);
+  const planHours = hours.map((_, h) => {
+    const d0 = new Date(dayStart);
+    d0.setHours(h, 0, 0, 0);
+    let t0 = d0.getTime();
+    if (t0 < dayStart) t0 += DAY;
+    return Math.round(dayGoal * (fracAt(curve, t0 + 3600_000) - fracAt(curve, t0)));
+  });
+  const hourOrder = Array.from({ length: 24 }, (_, i) => (s.dayStartHour + i) % 24);
+
+  const onEntry = (it: Intake) => {
+    Alert.alert(`${fmtTime(it.at)} · ${it.ml} ml`, it.source === 'bottle' ? `จาก ${bottleName(it.bottleId)}` : 'ดื่มจากที่อื่น', [
+      { text: 'ยกเลิก', style: 'cancel' },
+      { text: 'แก้ไข', onPress: () => router.push({ pathname: '/weigh', params: { mode: 'edit', editId: String(it.id), initial: String(it.ml) } }) },
+      { text: 'ลบ', style: 'destructive', onPress: () => st.deleteEntry(it.id) },
+    ]);
+  };
+
+  // ---------- week / month ----------
+  const n = range === 'week' ? 7 : 30;
+  const days = lastNDays(now, n, s.dayStartHour).map((d) => ({ ...d, total: data.totals.get(d.key) ?? 0, goal: d.key === repo.todayKey(s) ? st.goal : data.goalFor(d.key) }));
+  const withData = days.filter((d) => d.total > 0);
+  const avg = withData.length ? Math.round(withData.reduce((a, d) => a + d.total, 0) / withData.length) : 0;
+  const hit = days.filter((d) => d.total >= d.goal).length;
+  const rangeIntakes = data.intakes.filter((i) => i.at >= days[0].start);
+  const byHour = new Array(24).fill(0);
+  rangeIntakes.forEach((i) => (byHour[new Date(i.at).getHours()] += i.ml));
+  const peak = peakHour(byHour);
+  const avgSip = rangeIntakes.length ? Math.round(rangeIntakes.reduce((a, i) => a + i.ml, 0) / rangeIntakes.length) : 0;
+  const strk = streak(now, data.totals, (k) => (k === repo.todayKey(s) ? st.goal : data.goalFor(k)), s.dayStartHour);
+  const maxDay = Math.max(...days.map((d) => Math.max(d.total, d.goal)), 1);
+
+  return (
+    <Screen>
+      <ScrollView contentContainerStyle={{ padding: 20, gap: 14, paddingBottom: 40 }}>
+        <Txt v="title">สถิติ</Txt>
+        <Segmented<Range>
+          value={range}
+          onChange={setRange}
+          options={[
+            { value: 'day', label: 'วัน' },
+            { value: 'week', label: '7 วัน' },
+            { value: 'month', label: '30 วัน' },
+          ]}
+        />
+
+        {range === 'day' ? (
+          <>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Jelly onPress={() => setOffset((o) => Math.min(30, o + 1))} style={{ padding: 8 }}>
+                <IconChevron dir="left" color={C.primaryDark} />
+              </Jelly>
+              <Txt v="h2">{offset === 0 ? 'วันนี้' : offset === 1 ? 'เมื่อวาน' : dayKey}</Txt>
+              <Jelly onPress={() => setOffset((o) => Math.max(0, o - 1))} disabled={offset === 0} style={{ padding: 8 }}>
+                <IconChevron color={C.primaryDark} />
+              </Jelly>
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+              <Tile label="ดื่มแล้ว" value={dayTotal.toLocaleString('en-US')} unit={`/ ${dayGoal.toLocaleString('en-US')} ml`} />
+              <Tile label="สำเร็จ" value={`${Math.round((dayTotal / Math.max(1, dayGoal)) * 100)}`} unit="%" />
+              <Tile label="จำนวนครั้ง" value={String(dayIntakes.length)} unit="ครั้ง" />
+              <Tile label="เฉลี่ยต่อครั้ง" value={dayIntakes.length ? String(Math.round(dayTotal / dayIntakes.length)) : '-'} unit="ml" />
+            </View>
+            <Card>
+              <Txt v="sub" style={{ marginBottom: 8 }}>
+                รายชั่วโมง · <Txt style={{ color: C.primary }}>■</Txt> ดื่มจริง <Txt style={{ color: C.faint }}>■</Txt> แผน
+              </Txt>
+              <HourChart hours={hourOrder.map((h) => hours[h])} plan={hourOrder.map((h) => planHours[h])} labels={hourOrder} width={chartW} />
+            </Card>
+            <Card style={{ paddingVertical: 6 }}>
+              {dayIntakes.length === 0 ? (
+                <Txt v="sub" style={{ paddingVertical: 14, textAlign: 'center' }}>
+                  ยังไม่มีบันทึก
+                </Txt>
+              ) : (
+                [...dayIntakes].reverse().map((it, idx) => {
+                  const rd = it.readingId ? repo.readingFor(it.readingId) : null;
+                  return (
+                    <Jelly key={it.id} depth={0.97} onPress={() => onEntry(it)}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 12, gap: 12, borderTopWidth: idx ? 1 : 0, borderColor: C.line }}>
+                        <Txt style={{ fontFamily: F.numMed, color: C.sub, width: 48 }}>{fmtTime(it.at)}</Txt>
+                        <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: it.source === 'bottle' ? C.primary : C.sun }} />
+                        <View style={{ flex: 1 }}>
+                          <Txt>{it.source === 'bottle' ? bottleName(it.bottleId) || 'กระบอก' : 'ดื่มจากที่อื่น'}</Txt>
+                          {rd && rd.prevWeight !== null && (
+                            <Txt v="small">
+                              {Math.round(rd.prevWeight)} → {Math.round(rd.weight)} g
+                            </Txt>
+                          )}
+                        </View>
+                        <Txt v="num">{it.ml} ml</Txt>
+                      </View>
+                    </Jelly>
+                  );
+                })
+              )}
+            </Card>
+            <Txt v="small" style={{ textAlign: 'center' }}>
+              แตะรายการเพื่อแก้ไขหรือลบ
+            </Txt>
+          </>
+        ) : (
+          <>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+              <Tile label="เฉลี่ยต่อวัน" value={avg.toLocaleString('en-US')} unit="ml" />
+              <Tile label="วันที่ถึงเป้า" value={`${hit}/${n}`} unit="วัน" />
+              <Tile label="ต่อเนื่อง" value={String(strk)} unit="วัน 🔥" />
+              <Tile label="ดื่มบ่อยสุดช่วง" value={peak === null ? '-' : `${String(peak).padStart(2, '0')}:00`} />
+              <Tile label="เฉลี่ยต่อครั้ง" value={String(avgSip || '-')} unit="ml" />
+              <Tile label="รวม" value={(withData.reduce((a, d) => a + d.total, 0) / 1000).toFixed(1)} unit="ลิตร" />
+            </View>
+            <Card>
+              <DayBars days={days} max={maxDay} width={chartW} labelEvery={range === 'week' ? 1 : 5} />
+            </Card>
+            {range === 'month' && (
+              <Card>
+                <Txt v="sub" style={{ marginBottom: 10 }}>
+                  ปฏิทิน
+                </Txt>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {days.map((d) => {
+                    const p = Math.min(1, d.total / Math.max(1, d.goal));
+                    return (
+                      <View
+                        key={d.key}
+                        style={{
+                          width: (chartW - 6 * 6) / 7,
+                          aspectRatio: 1,
+                          borderRadius: 10,
+                          backgroundColor: p >= 1 ? C.primary : p > 0 ? `rgba(77,178,255,${0.15 + p * 0.55})` : C.soft,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Txt style={{ fontFamily: F.numMed, fontSize: 12, color: p >= 1 ? '#fff' : C.sub }}>{Number(d.key.slice(8))}</Txt>
+                      </View>
+                    );
+                  })}
+                </View>
+              </Card>
+            )}
+          </>
+        )}
+      </ScrollView>
+    </Screen>
+  );
+}
+
+function HourChart({ hours, plan, labels, width }: { hours: number[]; plan: number[]; labels: number[]; width: number }) {
+  const h = 140;
+  const max = Math.max(100, ...hours, ...plan);
+  const bw = width / 24;
+  return (
+    <Svg width={width} height={h + 18}>
+      {hours.map((v, i) => {
+        const ph = (plan[i] / max) * h;
+        return (
+          <Rect key={`p${i}`} x={i * bw + 1} y={h - ph} width={bw - 2} height={ph} rx={3} fill={C.faint} opacity={0.45} />
+        );
+      })}
+      {hours.map((v, i) => {
+        const vh = (v / max) * h;
+        return vh > 0 ? <Rect key={`v${i}`} x={i * bw + bw * 0.2} y={h - vh} width={bw * 0.6} height={vh} rx={3} fill={C.primary} /> : null;
+      })}
+      {labels.map((l, i) =>
+        i % 3 === 0 ? (
+          <SvgText key={i} x={i * bw + bw / 2} y={h + 14} fontSize={10} fill={C.sub} textAnchor="middle">
+            {String(l).padStart(2, '0')}
+          </SvgText>
+        ) : null,
+      )}
+    </Svg>
+  );
+}
+
+function DayBars({ days, max, width, labelEvery }: { days: { key: string; total: number; goal: number; start: number }[]; max: number; width: number; labelEvery: number }) {
+  const h = 150;
+  const bw = width / days.length;
+  return (
+    <Svg width={width} height={h + 20}>
+      {days.map((d, i) => {
+        const vh = (d.total / max) * h;
+        const ok = d.total >= d.goal;
+        return (
+          <Rect key={d.key} x={i * bw + bw * 0.15} y={h - vh} width={bw * 0.7} height={Math.max(vh, 2)} rx={Math.min(6, bw * 0.3)} fill={ok ? C.mint : C.primary} opacity={d.total ? 1 : 0.25} />
+        );
+      })}
+      {days.map((d, i) => {
+        const gy = h - (d.goal / max) * h;
+        return <Line key={`g${i}`} x1={i * bw} x2={(i + 1) * bw} y1={gy} y2={gy} stroke={C.sun} strokeWidth={2} strokeDasharray="4 3" />;
+      })}
+      {days.map((d, i) =>
+        i % labelEvery === 0 || i === days.length - 1 ? (
+          <SvgText key={`l${i}`} x={i * bw + bw / 2} y={h + 15} fontSize={10} fill={C.sub} textAnchor="middle">
+            {labelEvery === 1 ? TH_DOW[new Date(d.start).getDay()] : Number(d.key.slice(8))}
+          </SvgText>
+        ) : null,
+      )}
+    </Svg>
+  );
+}
