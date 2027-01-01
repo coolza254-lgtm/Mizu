@@ -5,6 +5,16 @@ import type { ReminderItem } from '../../domain/reminderPolicy';
 import { fmtClock, fmtTime } from '../../domain/time';
 import { canUndoClear, clearHistoryWithBackup, exportBackup, importBackup, undoClear } from '../../services/backup';
 import { ensurePermission, getNextReminder, rescheduleAll, sendTestNotification } from '../../services/notifications';
+import {
+  getQuickScanState,
+  isQuickScanShortcutSupported,
+  openDeviceButtonSettings,
+  pinHomeScanShortcut,
+  requestQuickSettingsScanTile,
+  setLauncherScanShortcut,
+  setPowerCameraShortcut,
+  type QuickScanState,
+} from '../../services/quickScan';
 import { getCurrentVersion } from '../../services/updater';
 import { useUpdateStore } from '../../services/updateStore';
 import { useApp } from '../../store/useApp';
@@ -32,11 +42,75 @@ export default function SettingsScreen() {
   const [next, setNext] = useState<ReminderItem | null>(null);
   const checkingUpdate = useUpdateStore((u) => u.checking);
   const checkManually = useUpdateStore((u) => u.checkManually);
+  const shortcutsSupported = isQuickScanShortcutSupported();
+  const [quickScan, setQuickScan] = useState<QuickScanState>({
+    powerCameraEnabled: false,
+    launcherAliasEnabled: false,
+    canPinShortcut: false,
+    canRequestTile: false,
+  });
 
   useEffect(() => {
     const t = setTimeout(() => setNext(getNextReminder()), 600);
     return () => clearTimeout(t);
   }, [st.dataVersion]);
+
+  useEffect(() => {
+    if (!shortcutsSupported) return;
+    getQuickScanState()
+      .then(setQuickScan)
+      .catch(() => {});
+  }, [shortcutsSupported]);
+
+  const handleTogglePowerCamera = async (v: boolean) => {
+    try {
+      const enabled = await setPowerCameraShortcut(v);
+      setQuickScan((prev) => ({ ...prev, powerCameraEnabled: enabled }));
+      if (enabled) {
+        Alert.alert(
+          'เปิดทางลัดปุ่ม Power แล้ว',
+          'ลองกดปุ่ม Power 2 ที แล้วเลือก "Mizu สแกน" → ตลอดไป เพื่อเปิดหน้าสแกนได้ทันที'
+        );
+      }
+    } catch {
+      Alert.alert('ตั้งค่าไม่สำเร็จ');
+    }
+  };
+
+  const handleToggleLauncherAlias = async (v: boolean) => {
+    try {
+      const enabled = await setLauncherScanShortcut(v);
+      setQuickScan((prev) => ({ ...prev, launcherAliasEnabled: enabled }));
+      if (enabled) {
+        Alert.alert(
+          'เปิดไอคอน "สแกนตาชั่ง" แล้ว',
+          'ไปที่ ตั้งค่าเครื่อง → ปุ่มข้าง / ปุ่ม Power (กด 2 ครั้ง) → เปิดแอป → เลือก "สแกนตาชั่ง"',
+          [
+            { text: 'ปิด', style: 'cancel' },
+            { text: 'เปิดตั้งค่าปุ่มเครื่อง', onPress: () => openDeviceButtonSettings().catch(() => {}) },
+          ]
+        );
+      }
+    } catch {
+      Alert.alert('ตั้งค่าไม่สำเร็จ');
+    }
+  };
+
+  const handlePinHome = async () => {
+    const ok = await pinHomeScanShortcut().catch(() => false);
+    if (!ok) {
+      Alert.alert('ปักหมุดไม่ได้อัตโนมัติ', 'กดค้างที่ไอคอน Mizu บนหน้าจอโฮม แล้วลาก "สแกนตาชั่ง" ออกมาวางได้ทันที');
+    }
+  };
+
+  const handleAddTile = async () => {
+    const res = await requestQuickSettingsScanTile().catch(() => 'manual' as const);
+    if (res === 'already_added') {
+      Alert.alert('มีปุ่มนี้อยู่แล้ว', 'ปัดแถบด้านบนลงแล้วแตะ "สแกนตาชั่ง" ได้เลย');
+    } else if (res === 'manual') {
+      Alert.alert('เพิ่มปุ่มในแถบปัดลง', 'ปัดแถบแจ้งเตือนด้านบนลง 2 ครั้ง → แตะแก้ไข (ดินสอ) → ลาก "สแกนตาชั่ง" ขึ้นมา');
+    }
+  };
 
   const handleCheckUpdate = async () => {
     if (checkingUpdate) return;
@@ -112,6 +186,28 @@ export default function SettingsScreen() {
             </>
           )}
         </Section>
+
+        {shortcutsSupported && (
+          <Section title="ทางลัดสแกนด่วน">
+            <Row
+              label="กดปุ่ม Power 2 ที (แทนกล้องด่วน)"
+              sub={quickScan.powerCameraEnabled ? 'กดปุ่ม Power 2 ที → เลือก "Mizu สแกน"' : 'ใช้สิทธิ์กล้องด่วนของเครื่องเปิดหน้าสแกน'}
+              right={<Toggle value={quickScan.powerCameraEnabled} onChange={handleTogglePowerCamera} />}
+            />
+            <Divider />
+            <Row
+              label="ไอคอน 'สแกนตาชั่ง' สำหรับปุ่มข้าง"
+              sub="สำหรับ Samsung / Xiaomi ที่ตั้งกด 2 ทีเปิดแอปได้"
+              right={<Toggle value={quickScan.launcherAliasEnabled} onChange={handleToggleLauncherAlias} />}
+            />
+            <Divider />
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 10 }}>
+              <Chip small label="ปักหมุดหน้าโฮม" onPress={handlePinHome} />
+              <Chip small label="เพิ่มในแถบปัดลง" onPress={handleAddTile} />
+              <Chip small label="ตั้งค่าปุ่มเครื่อง" onPress={() => openDeviceButtonSettings().catch(() => {})} />
+            </View>
+          </Section>
+        )}
 
         <Section title="แอปและข้อมูล">
           <Row label="มองเห็นน้ำในกระบอก" right={<Toggle value={s.xray} onChange={(v) => set({ xray: v })} />} />

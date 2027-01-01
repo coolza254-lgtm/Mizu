@@ -31,7 +31,7 @@ const CORNER_SIZE = 22;
 const CORNER_RADIUS = 10;
 
 export default function ScanScale() {
-  const p = useLocalSearchParams<{ mode?: 'weigh' | 'fill'; bottleId?: string }>();
+  const p = useLocalSearchParams<{ mode?: 'weigh' | 'fill'; bottleId?: string; t?: string }>();
   const mode = p.mode ?? 'weigh';
   const insets = useSafeAreaInsets();
   const st = useApp();
@@ -69,6 +69,29 @@ export default function ScanScale() {
   const finishedRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Reset scan state cleanly when re-launched via quick shortcut (`mizu://scan?t=...`)
+  useEffect(() => {
+    if (!p.t) return;
+    if (timerRef.current) clearTimeout(timerRef.current);
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    finishedRef.current = false;
+    hasShownBoxRef.current = false;
+    trackerRef.current.reset();
+    setLockedValue(null);
+    setSavedLabel(null);
+    setLiveValue(null);
+    setProgress(0);
+    boxOpacity.value = 0;
+  }, [p.t, boxOpacity]);
+
+  const closeToHome = useCallback(() => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/');
+    }
+  }, []);
 
   const closeToWeigh = useCallback(
     (scanned?: number) => {
@@ -398,7 +421,7 @@ export default function ScanScale() {
             </Jelly>
           )}
           <Jelly
-            onPress={() => closeToWeigh()}
+            onPress={closeToHome}
             style={{
               width: 42,
               height: 42,
