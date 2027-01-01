@@ -130,15 +130,17 @@ object SevenSegDecoder {
     h: Int
   ): PanelRect? {
     if (w < 40 || h < 30) return null
-    val step = if (w >= 200 || h >= 200) 2 else 1
+    val step = if (w >= 460 || h >= 560) 2 else 1
     val sw = w / step
     val sh = h / step
     val total = sw * sh
     if (total < 200) return null
 
-    val blueMask = BooleanArray(total)
+    val brightBlueMask = BooleanArray(total)
+    val slateBlueMask = BooleanArray(total)
     val darkMask = BooleanArray(total)
-    var blueCnt = 0
+    var brightBlueCnt = 0
+    var slateBlueCnt = 0
     var darkCnt = 0
 
     for (sy in 0 until sh) {
@@ -149,10 +151,16 @@ object SevenSegDecoder {
         val r = rCh[si]
         val b = bCh[si]
         val y = yCh[si]
-        // Unified blue LCD mask (catches both bright-blue ON and slate-blue OFF without chopping gradients!)
-        if (b - r > 14 && b > 65) {
-          blueMask[dstRow + sx] = true
-          blueCnt++
+        val blueness = b - r
+        // Pass 1A: Glowing cyan/blue-white backlit LCD (cleanly ignores cool-white scale body & unlit slate panels)
+        if (blueness > 32 && b > 180) {
+          brightBlueMask[dstRow + sx] = true
+          brightBlueCnt++
+        }
+        // Pass 1B: Slate-blue / unlit blue LCD (y < 195 excludes bright white plastic bezel!)
+        if (blueness > 14 && b > 65 && y < 195) {
+          slateBlueMask[dstRow + sx] = true
+          slateBlueCnt++
         }
         if (y < 85) {
           darkMask[dstRow + sx] = true
@@ -161,26 +169,23 @@ object SevenSegDecoder {
       }
     }
 
-    val minBluePixels = (total * 0.0035f).toInt().coerceAtLeast(24)
+    val minBluePixels = (total * 0.0012f).toInt().coerceAtLeast(32)
 
-    // Pass 1: Unified Blue/Cyan/Slate LCD via 2D connected components
-    if (blueCnt >= minBluePixels) {
-      val rect = findBestComponentRect(blueMask, sw, sh, minFill = 0.42f, minAspect = 1.15f, maxAspect = 8.0f)
+    // Pass 1A: Bright backlit blue/cyan LCD (highest priority & razor-sharp edges)
+    if (brightBlueCnt >= minBluePixels) {
+      val rect = findBestComponentRect(brightBlueMask, sw, sh, minFill = 0.42f, minAspect = 1.15f, maxAspect = 8.0f)
       if (rect != null) {
         val fullRect = scaleRectUp(rect, step, w, h)
-        // Classify bright backlit ON vs slate-blue OFF using the panel's actual blue brightness
-        var brightPix = 0
-        var area = 0
-        for (py in fullRect.y0..fullRect.y1 step 2) {
-          val off = py * w
-          for (px in fullRect.x0..fullRect.x1 step 2) {
-            val idx = off + px
-            if (bCh[idx] - rCh[idx] > 24 && bCh[idx] > 145) brightPix++
-            area++
-          }
-        }
-        val kind = if (area > 0 && brightPix > area * 0.50f) PanelKind.BRIGHT_BLUE else PanelKind.SLATE_BLUE
-        return PanelRect(fullRect.x0, fullRect.y0, fullRect.x1, fullRect.y1, kind)
+        return PanelRect(fullRect.x0, fullRect.y0, fullRect.x1, fullRect.y1, PanelKind.BRIGHT_BLUE)
+      }
+    }
+
+    // Pass 1B: Slate-blue / backlight-OFF LCD (also handles uneven shading across unlit LCD)
+    if (slateBlueCnt >= minBluePixels) {
+      val rect = findBestComponentRect(slateBlueMask, sw, sh, minFill = 0.40f, minAspect = 1.15f, maxAspect = 8.0f)
+      if (rect != null) {
+        val fullRect = scaleRectUp(rect, step, w, h)
+        return PanelRect(fullRect.x0, fullRect.y0, fullRect.x1, fullRect.y1, PanelKind.SLATE_BLUE)
       }
     }
 
@@ -394,21 +399,24 @@ object SevenSegDecoder {
       return PanelCrop(RectI(0, 0, w - 1, h - 1), BooleanArray(total) { true }, PanelKind.INVERTED_DARK, maxCh, true)
     }
 
-    // Unified blue LCD check (handles both bright-blue backlit ON and slate-blue OFF without gradient chopping!)
-    var blueCnt = 0
+    // Tiered blue LCD refinement: bright backlit first (ignores cool white plastic bezel!), then slate-blue OFF
+    var brightBlueCnt = 0
+    var slateBlueCnt = 0
     for (i in 0 until total) {
-      if (bCh[i] - rCh[i] > 14 && bCh[i] > 65) blueCnt++
+      val blueness = bCh[i] - rCh[i]
+      if (blueness > 32 && bCh[i] > 180) brightBlueCnt++
+      if (blueness > 14 && bCh[i] > 65 && yCh[i] < 195) slateBlueCnt++
     }
     val minBlue = if (hintKind == PanelKind.BRIGHT_BLUE || hintKind == PanelKind.SLATE_BLUE) {
-      (total * 0.08f).toInt()
+      (total * 0.06f).toInt()
     } else {
-      (total * 0.0035f).toInt().coerceAtLeast(80)
+      (total * 0.0015f).toInt().coerceAtLeast(60)
     }
 
-    if (blueCnt >= minBlue) {
-      val mask = BooleanArray(total) { i -> (bCh[i] - rCh[i] > 14) && (bCh[i] > 65) }
-      // Use 2x subsampled connected component search for speed, then map back to full crop
-      val step = if (w >= 180 || h >= 180) 2 else 1
+    val tryBrightFirst = hintKind != PanelKind.SLATE_BLUE
+    if (tryBrightFirst && brightBlueCnt >= minBlue) {
+      val mask = BooleanArray(total) { i -> (bCh[i] - rCh[i] > 32) && (bCh[i] > 180) }
+      val step = if (w >= 260 || h >= 260) 2 else 1
       val sw = w / step
       val sh = h / step
       val subMask = if (step == 1) mask else BooleanArray(sw * sh) { idx ->
@@ -419,19 +427,26 @@ object SevenSegDecoder {
       val subRect = findBestComponentRect(subMask, sw, sh, minFill = 0.40f, minAspect = 1.08f, maxAspect = 8.5f)
       if (subRect != null) {
         val fullRect = scaleRectUp(subRect, step, w, h)
-        val inset = insetRect(fullRect, 0.02f, 0.03f)
-        var brightPix = 0
-        var area = 0
-        for (py in inset.y0..inset.y1 step 2) {
-          val off = py * w
-          for (px in inset.x0..inset.x1 step 2) {
-            val idx = off + px
-            if (bCh[idx] - rCh[idx] > 24 && bCh[idx] > 145) brightPix++
-            area++
-          }
-        }
-        val kind = if (area > 0 && brightPix > area * 0.50f) PanelKind.BRIGHT_BLUE else PanelKind.SLATE_BLUE
-        return PanelCrop(inset, sliceMask(mask, w, inset), kind, rCh, false)
+        val inset = insetRect(fullRect, 0.025f, 0.06f)
+        return PanelCrop(inset, sliceMask(mask, w, inset), PanelKind.BRIGHT_BLUE, rCh, false)
+      }
+    }
+
+    if (slateBlueCnt >= minBlue) {
+      val mask = BooleanArray(total) { i -> (bCh[i] - rCh[i] > 14) && (bCh[i] > 65) && (yCh[i] < 195) }
+      val step = if (w >= 260 || h >= 260) 2 else 1
+      val sw = w / step
+      val sh = h / step
+      val subMask = if (step == 1) mask else BooleanArray(sw * sh) { idx ->
+        val sy = idx / sw
+        val sx = idx - sy * sw
+        mask[(sy * step) * w + sx * step]
+      }
+      val subRect = findBestComponentRect(subMask, sw, sh, minFill = 0.38f, minAspect = 1.08f, maxAspect = 8.5f)
+      if (subRect != null) {
+        val fullRect = scaleRectUp(subRect, step, w, h)
+        val inset = insetRect(fullRect, 0.025f, 0.06f)
+        return PanelCrop(inset, sliceMask(mask, w, inset), PanelKind.SLATE_BLUE, rCh, false)
       }
     }
 
@@ -494,8 +509,8 @@ object SevenSegDecoder {
     val total = w * h
     val visited = BooleanArray(total)
     val queue = IntArray(total)
-    val minW = max(8, (w * 0.07f).toInt())
-    val minH = max(5, (h * 0.035f).toInt())
+    val minW = max(10, (w * 0.045f).toInt())
+    val minH = max(6, (h * 0.022f).toInt())
 
     var bestRect: RectI? = null
     var bestScore = -1f
@@ -1002,6 +1017,52 @@ object SevenSegDecoder {
       }
     }
 
+    // Strip shallow recessed-bezel shadow strips glued to the very top/bottom margin of blue LCD panels
+    if (kind == PanelKind.BRIGHT_BLUE || kind == PanelKind.SLATE_BLUE) {
+      val topBand = max(4, (h * 0.12f).toInt())
+      val botBand = h - 1 - topBand
+      val maxBezelH = max(5, (h * 0.14f).toInt())
+      val visited = BooleanArray(w * h)
+      val queue = IntArray(w * h)
+      val comp = IntArray(w * h)
+      for (start in denoised.indices) {
+        if (!denoised[start] || visited[start]) continue
+        visited[start] = true
+        var head = 0
+        var tail = 0
+        queue[tail++] = start
+        var cLen = 0
+        var cy0 = start / w
+        var cy1 = cy0
+        var touchesInnerEdge = false
+
+        while (head < tail) {
+          val cur = queue[head++]
+          comp[cLen++] = cur
+          val cy = cur / w
+          val cx = cur - cy * w
+          if (cy < cy0) cy0 = cy
+          if (cy > cy1) cy1 = cy
+          if (
+            cy <= 2 || cy >= h - 3 ||
+            !inner[(cy - 1) * w + cx] || !inner[(cy + 1) * w + cx]
+          ) {
+            touchesInnerEdge = true
+          }
+          if (cx > 0 && denoised[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[tail++] = cur - 1 }
+          if (cx + 1 < w && denoised[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[tail++] = cur + 1 }
+          if (cy > 0 && denoised[cur - w] && !visited[cur - w]) { visited[cur - w] = true; queue[tail++] = cur - w }
+          if (cy + 1 < h && denoised[cur + w] && !visited[cur + w]) { visited[cur + w] = true; queue[tail++] = cur + w }
+        }
+
+        val compH = cy1 - cy0 + 1
+        val inOuterVerticalMargin = (cy1 <= topBand) || (cy0 >= botBand)
+        if (touchesInnerEdge && inOuterVerticalMargin && compH <= maxBezelH) {
+          for (i in 0 until cLen) denoised[comp[i]] = false
+        }
+      }
+    }
+
     return BinarizeResult(denoised, contrast, p99)
   }
 
@@ -1149,7 +1210,7 @@ object SevenSegDecoder {
       colCounts[x] = s
     }
 
-    val colMin = max(1, (h * 0.025f).toInt())
+    val colMin = if (h >= 28) max(2, (h * 0.045f).toInt()) else max(1, (h * 0.025f).toInt())
     val raw = ArrayList<Pair<Int, Int>>()
     var start = -1
     for (x in 0 until w) {
@@ -1240,7 +1301,13 @@ object SevenSegDecoder {
         val prevIsNarrowBar = (prev.x1 - prev.x0 + 1) <= (h * 0.22f).toInt()
         val segIsNarrowBar = (seg.x1 - seg.x0 + 1) <= (h * 0.22f).toInt()
         val looksLikeDoubleOne = bothFullHeight && prevIsNarrowBar && segIsNarrowBar && gap >= max(2, (h * 0.04f).toInt())
-        if (gap <= maxGap && combW <= maxCombW && !looksLikeDoubleOne) {
+        // Never merge a tiny detached indicator (like the Simplus 'g'/'oz' arrow triangle) onto the right of a tall digit!
+        val segW = seg.x1 - seg.x0 + 1
+        val looksLikeRightIndicator =
+          prevH >= (h * 0.62f).toInt() &&
+            segH <= (h * 0.30f).toInt() &&
+            (gap >= 2 || (gap >= 1 && segW <= (h * 0.24f).toInt()))
+        if (gap <= maxGap && combW <= maxCombW && !looksLikeDoubleOne && !looksLikeRightIndicator) {
           merged[merged.size - 1] = Cluster(prev.x0, seg.x1, min(prev.y0, seg.y0), max(prev.y1, seg.y1))
         } else {
           merged.add(seg)
@@ -1627,6 +1694,32 @@ object SevenSegDecoder {
       }
     }
     return out
+  }
+
+  /**
+   * Builds a crisp contrast-stretched RGB/grayscale Bitmap directly from raw camera luma/RGB
+   * without any binarization or LCD-panel assumption, for the independent raw full-viewfinder ML Kit engine.
+   */
+  fun buildRawContrastBitmap(rCh: IntArray, bCh: IntArray, yCh: IntArray, w: Int, h: Int): Bitmap {
+    val total = w * h
+    val pixels = IntArray(total)
+    val hist = IntArray(256)
+    for (i in 0 until total step 2) hist[yCh[i].coerceIn(0, 255)]++
+    val sampleCount = (total + 1) / 2
+    val pLow = percentileFromHist(hist, sampleCount, 0.02f)
+    val pHigh = percentileFromHist(hist, sampleCount, 0.98f)
+    val span = max(32, pHigh - pLow).toFloat()
+    val invSpan = 255f / span
+
+    for (i in 0 until total) {
+      val r = ((rCh[i] - pLow) * invSpan).toInt().coerceIn(0, 255)
+      val y = ((yCh[i] - pLow) * invSpan).toInt().coerceIn(0, 255)
+      val b = ((bCh[i] - pLow) * invSpan).toInt().coerceIn(0, 255)
+      // Reconstruct approximate G from Y, R, B for natural color ML Kit OCR
+      val g = ((y * 10 - r * 3 - b) / 6).coerceIn(0, 255)
+      pixels[i] = Color.rgb(r, g, b)
+    }
+    return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
   }
 
   private fun finalizeMlKitBitmap(pixels: IntArray, outW: Int, outH: Int): Bitmap {

@@ -33,13 +33,13 @@ export async function configureNotifications() {
       // eslint-disable-next-line import/namespace -- exported type-safely, the rule can't see it
       importance: Notifications.AndroidImportance.HIGH,
       vibrationPattern: [0, 180, 120, 180],
-      lightColor: '#4DB6FF',
+      lightColor: '#196A62',
       sound: 'default',
     });
   }
   await Notifications.setNotificationCategoryAsync(CATEGORY, [
     { identifier: ACTION_DRANK, buttonTitle: 'ดื่มแล้ว ✓', options: { opensAppToForeground: false } },
-    { identifier: ACTION_WEIGH, buttonTitle: 'ชั่งน้ำหนัก', options: { opensAppToForeground: true } },
+    { identifier: ACTION_WEIGH, buttonTitle: 'สแกนตาชั่ง', options: { opensAppToForeground: true } },
     { identifier: ACTION_SNOOZE, buttonTitle: `เลื่อน ${SNOOZE_MIN} นาที`, options: { opensAppToForeground: false } },
   ]);
 }
@@ -140,7 +140,7 @@ async function doReschedule() {
         data: { ml: it.ml, kind: it.kind },
         categoryIdentifier: it.kind === 'nudge' ? CATEGORY : undefined,
         sound: 'default',
-        color: '#4DB6FF',
+        color: '#196A62',
       },
       trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: new Date(it.at), channelId: CHANNEL },
     });
@@ -187,10 +187,11 @@ export async function sendTestNotification() {
   await ensurePermission();
   await Notifications.scheduleNotificationAsync({
     content: {
-      title: 'ทดสอบแจ้งเตือน 💧',
-      body: 'ถ้าเห็นข้อความนี้ แปลว่าแจ้งเตือนทำงานปกติ ลองกดปุ่มด้านล่างดูได้นะ',
-      data: { ml: 100, kind: 'nudge' },
+      title: 'ควรดื่ม 200 ml ตอนนี้',
+      body: 'ทดสอบแจ้งเตือน Mizu · แตะเพื่อสแกนตาชั่งหรือกดดื่มแล้ว',
+      data: { ml: 200, kind: 'nudge' },
       categoryIdentifier: CATEGORY,
+      color: '#196A62',
     },
     trigger: { type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL, seconds: 5, channelId: CHANNEL },
   });

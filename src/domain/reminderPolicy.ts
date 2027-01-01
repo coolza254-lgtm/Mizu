@@ -1,7 +1,7 @@
 import { advise } from './advisor';
-import { bottleFraction, targetWeightAfter } from './intake';
+import { targetWeightAfter } from './intake';
 import { computePlan, fracAt, IntakeLite, PlanSettings } from './planner';
-import { clockOf, DAY, fmtTime, HOUR, inClockRange, MIN } from './time';
+import { clockOf, DAY, HOUR, inClockRange, MIN } from './time';
 import type { Bottle, HourEngagement, ReminderLevel, Settings } from './types';
 
 export type ReminderItem = {
@@ -16,12 +16,12 @@ export type ReminderItem = {
 type LevelParams = { threshold: number; maxGap: number; repeats: number[]; afterDrink: number; slot: number };
 
 export const LEVELS: Record<ReminderLevel, LevelParams> = {
-  light: { threshold: 260, maxGap: 150 * MIN, repeats: [60 * MIN, 90 * MIN, 120 * MIN], afterDrink: 40 * MIN, slot: 90 },
-  normal: { threshold: 180, maxGap: 100 * MIN, repeats: [40 * MIN, 60 * MIN, 90 * MIN], afterDrink: 25 * MIN, slot: 60 },
-  strong: { threshold: 120, maxGap: 70 * MIN, repeats: [30 * MIN, 45 * MIN, 60 * MIN], afterDrink: 20 * MIN, slot: 45 },
+  light: { threshold: 220, maxGap: 140 * MIN, repeats: [75 * MIN, 90 * MIN, 120 * MIN], afterDrink: 35 * MIN, slot: 90 },
+  normal: { threshold: 160, maxGap: 105 * MIN, repeats: [60 * MIN, 75 * MIN, 90 * MIN], afterDrink: 30 * MIN, slot: 60 },
+  strong: { threshold: 120, maxGap: 75 * MIN, repeats: [45 * MIN, 60 * MIN, 75 * MIN], afterDrink: 25 * MIN, slot: 45 },
 };
 
-const MAX_PER_DAY = 12;
+const MAX_PER_DAY = 10;
 const STEP = 5 * MIN;
 
 export type ReminderInput = {
@@ -54,17 +54,11 @@ function skipQuiet(t: number, s: ReminderInput['settings']): number {
   return t + delta * MIN;
 }
 
-function pick<T>(arr: T[], seed: number): T {
-  return arr[Math.abs(Math.floor(seed)) % arr.length];
-}
-
 function describe(
   inp: ReminderInput,
   at: number,
   drunk: number,
   goal: number,
-  lastDrink: number | null,
-  seed: number,
   intakes: IntakeLite[],
 ): ReminderItem | null {
   const plan = computePlan({
@@ -77,31 +71,31 @@ function describe(
   });
   if (plan.remaining <= 0 || !plan.next) return null;
   const advice = advise({ now: at, plan, intakes, bodyWeight: inp.settings.bodyWeight ?? 60 });
-  if (advice.ml <= 0) return null; // too soon after drinking, or too late in the evening
+  if (advice.ml <= 0) return null;
+
   const ml = advice.ml;
-  const deficit = -plan.diff;
-  const sinceH = lastDrink ? (at - lastDrink) / HOUR : null;
+  const deficit = Math.max(0, Math.round(-plan.diff / 10) * 10);
 
-  let title: string;
-  if (deficit > 400) title = pick([`ตามหลังแผนอยู่ ${Math.round(deficit / 10) * 10} ml`, 'ช้ากว่าแผนนิดนึง ค่อยๆ ไล่กันนะ'], seed);
-  else if (sinceH !== null && sinceH >= 1.5) title = pick([`ไม่ได้จิบน้ำมา ${sinceH.toFixed(1)} ชม. แล้ว`, 'คอแห้งแล้วหรือยัง?'], seed);
-  else title = pick(['ได้เวลาจิบน้ำแล้ว 💧', 'พักแป๊บ จิบน้ำกัน 💧', 'น้ำรออยู่นะ 💧', 'จิบนิดนึงน้า 💧'], seed);
+  // Simple & direct: tell the user immediately how much to drink right now and how far behind they are
+  const title = deficit >= 100
+    ? `ควรดื่ม ${ml} ml ตอนนี้ (ตามหลังเป้า ${deficit} ml)`
+    : `ควรดื่ม ${ml} ml ตอนนี้`;
 
-  let body = `ตอนนี้ควรดื่ม ${ml} ml`;
+  let body = `วันนี้ ${Math.round(drunk).toLocaleString('en-US')} / ${Math.round(goal).toLocaleString('en-US')} ml`;
   if (inp.bottle) {
     const w = targetWeightAfter(inp.bottle, ml);
     if (w !== null) {
-      const frac = bottleFraction(inp.bottle, ml);
-      body += ` · ชั่งแล้วควรเหลือ ~${w} g${frac ? ` (${frac})` : ''}`;
-    } else body += ' · น้ำในกระบอกใกล้หมด เติมก่อนนะ';
+      body += ` · ชั่งแล้วควรเหลือ ~${w} g`;
+    } else {
+      body += ' · น้ำในกระบอกใกล้หมด เติมน้ำก่อนนะ';
+    }
   }
-  body += ` · วันนี้ ${drunk}/${goal} ml`;
   return { at, title, body, ml, kind: 'nudge' };
 }
 
-/** Build the chain of nudges for one logical day assuming the user does not drink further. */
+/** Build the deficit-driven chain of nudges for one logical day. */
 function dayChain(inp: ReminderInput, startAt: number, goal: number, intakes: IntakeLite[]): ReminderItem[] {
-  const lv = LEVELS[inp.settings.reminderLevel];
+  const lv = LEVELS[inp.settings.reminderLevel] ?? LEVELS.normal;
   const base = computePlan({ now: startAt, settings: inp.settings, goal, intakes, profile: inp.profile, slotMinutes: lv.slot });
   if (base.remaining <= 0) return [];
   const { win, curve } = base;
@@ -109,16 +103,15 @@ function dayChain(inp: ReminderInput, startAt: number, goal: number, intakes: In
   const last = base.lastDrinkAt;
   const out: ReminderItem[] = [];
 
-  let t = Math.max(startAt + MIN, win.wake + 10 * MIN);
+  let t = Math.max(startAt + MIN, win.wake + 15 * MIN);
   if (last) t = Math.max(t, last + lv.afterDrink);
   if (base.tooFast) t = Math.max(t, startAt + HOUR);
 
-  // first nudge: when the plan gets ahead of actual by threshold, or the gap since last drink gets long
-  const gapFrom = last ?? win.wake;
+  // Only trigger once actual intake falls behind expected pace by `threshold`
   let first: number | null = null;
   for (let x = t; x <= win.drinkEnd; x += STEP) {
     const expected = goal * fracAt(curve, x);
-    if (expected - drunk >= lv.threshold || x - gapFrom >= lv.maxGap) {
+    if (expected - drunk >= lv.threshold) {
       first = x;
       break;
     }
@@ -128,7 +121,7 @@ function dayChain(inp: ReminderInput, startAt: number, goal: number, intakes: In
   let at = skipQuiet(first, inp.settings);
   let k = 0;
   while (at <= win.drinkEnd && out.length < MAX_PER_DAY) {
-    const item = describe(inp, at, drunk, goal, last, at / MIN + k, intakes);
+    const item = describe(inp, at, drunk, goal, intakes);
     if (item) out.push(item);
     const gap = lv.repeats[Math.min(k, lv.repeats.length - 1)] * engagementFactor(inp.engagement, new Date(at).getHours());
     at = skipQuiet(at + gap, inp.settings);
@@ -137,22 +130,21 @@ function dayChain(inp: ReminderInput, startAt: number, goal: number, intakes: In
   return out;
 }
 
-/** All reminders to schedule now: the rest of today, plus tomorrow in case the app isn't opened. */
+/** All reminders to schedule now: deficit-based reminders for today + tomorrow morning start. */
 export function planReminders(inp: ReminderInput): ReminderItem[] {
   const items: ReminderItem[] = [];
   const todayPlan = computePlan({ now: inp.now, settings: inp.settings, goal: inp.goal, intakes: inp.intakes });
   items.push(...dayChain(inp, inp.now, inp.goal, inp.intakes));
 
-  // tomorrow: morning hello + a default chain
-  const tomorrowRef = todayPlan.win.dayStart + DAY + HOUR; // inside tomorrow's logical day
+  const tomorrowRef = todayPlan.win.dayStart + DAY + HOUR;
   const tPlan = computePlan({ now: tomorrowRef, settings: inp.settings, goal: inp.tomorrowGoal, intakes: [] });
   const tw = tPlan.win;
   const morningAt = tw.wake + 5 * MIN;
   if (morningAt > inp.now) {
     items.push({
       at: morningAt,
-      title: 'อรุณสวัสดิ์ ☀️',
-      body: `เป้าวันนี้ ${inp.tomorrowGoal} ml · เริ่มด้วยน้ำ 1 แก้วหลังตื่นนะ`,
+      title: 'เริ่มวันใหม่ · ควรดื่ม 250 ml',
+      body: `เป้าวันนี้ ${Math.round(inp.tomorrowGoal).toLocaleString('en-US')} ml`,
       ml: 250,
       kind: 'morning',
     });

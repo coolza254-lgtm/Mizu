@@ -28,7 +28,7 @@ class ScaleScannerViewManager : SimpleViewManager<ScaleScannerView>() {
     view.setTorch(torch)
   }
 
-  @ReactProp(name = "zoom", defaultFloat = 1.5f)
+  @ReactProp(name = "zoom", defaultFloat = 1.65f)
   fun setZoom(view: ScaleScannerView, zoom: Float) {
     view.setZoom(zoom)
   }

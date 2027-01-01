@@ -161,4 +161,26 @@ describe('createDualEngineTracker', () => {
     expect(locked.stable).toBe(574);
     expect(locked.crossConfirmed).toBe(false);
   });
+
+  it('cross-locks fast when cropped ML Kit and raw full-frame ML Kit agree even if 7-seg disagrees', () => {
+    const tracker = createDualEngineTracker({
+      required: 3,
+      mlRequired: 2,
+      minSettleMs: 85,
+      min7SegConfidence: 0.7,
+    });
+
+    expect(tracker.push('7seg', 514, 0.85, 100).stable).toBeNull();
+    expect(tracker.push('mlkit_raw', 574, 0.92, 120).stable).toBeNull();
+    // 90ms later cropped ML Kit confirms 574 -> instant cross-lock!
+    const locked = tracker.push('mlkit', 574, 0.92, 210);
+    expect(locked.stable).toBe(574);
+    expect(locked.crossConfirmed).toBe(true);
+  });
+
+  it('strips stray glare punctuation around scale numbers', () => {
+    const range = { min: 150, max: 1200 };
+    expect(parseScaleReading('574°', range)).toBe(574);
+    expect(parseScaleReading('•574:', range)).toBe(574);
+  });
 });

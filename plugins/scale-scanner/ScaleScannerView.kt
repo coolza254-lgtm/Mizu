@@ -41,37 +41,48 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   private val previewView = PreviewView(reactContext).apply {
     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
     scaleType = PreviewView.ScaleType.FILL_CENTER
-    // SurfaceView mode is faster and renders crisper than TextureView on Android
     implementationMode = PreviewView.ImplementationMode.PERFORMANCE
   }
 
   private val analysisExecutor = Executors.newSingleThreadExecutor()
-  private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-  private val mlBusy = AtomicBoolean(false)
+  // Two independent ML Kit clients run concurrently:
+  // 1. croppedRecognizer -> tight native-res LCD crop (sticky grayscale / stroke-closed binary)
+  // 2. rawRecognizer     -> raw full-viewfinder color crop (zero panel-detection dependency + box cross-cueing!)
+  private val croppedRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+  private val rawRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+  private val mlCroppedBusy = AtomicBoolean(false)
+  private val mlRawBusy = AtomicBoolean(false)
 
   private var cameraProvider: ProcessCameraProvider? = null
   private var camera: Camera? = null
   private var isBound = false
   private var isActive = true
   private var isTorchOn = false
-  private var targetZoom = 1.5f
+  private var targetZoom = 1.65f
+  @Volatile
+  private var currentAutoZoom = 1.65f
 
   // Full-screen scanning (no static focus box!)
   private var roiWidthFrac = 1.0f
-  private var roiHeightFrac = 0.86f
+  private var roiHeightFrac = 0.88f
   private var roiCenterYFrac = 0.50f
 
-  // High-rate loop: coarse-to-fine 7-seg runs ~35-40 fps (< 3 ms); ML Kit runs back-to-back (~35 ms)
-  private val minFrameIntervalMs = 20L
-  private val minMlIntervalMs = 35L
+  // Maximum throughput loop: 7-seg (~40 fps), Cropped ML Kit (back-to-back ~20 ms), Raw ML Kit (~60 ms)
+  private val minFrameIntervalMs = 16L
+  private val minCroppedMlIntervalMs = 20L
+  private val minRawMlIntervalMs = 60L
   @Volatile
   private var lastFrameMs = 0L
   @Volatile
-  private var lastMlDispatchMs = 0L
+  private var lastCroppedMlMs = 0L
+  @Volatile
+  private var lastRawMlMs = 0L
   @Volatile
   private var lastExposureAdjustMs = 0L
   @Volatile
   private var lastAutoFocusMs = 0L
+  @Volatile
+  private var lastAutoZoomMs = 0L
   private var lastAfNormX = 0.5f
   private var lastAfNormY = 0.5f
   private var currentExposureIdx = 0
@@ -81,16 +92,18 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   private var uBytes = ByteArray(0)
   private var vBytes = ByteArray(0)
 
-  // Temporal panel tracking: once the LCD is found, subsequent frames crop directly at 1:1 native res!
+  // Temporal panel tracking (shared between 7-seg panel finder & Raw ML Kit cross-cueing)
+  @Volatile
   private var trackedUprightRect: FloatArray? = null // [x0, y0, x1, y1] in upright image pixels
+  @Volatile
   private var trackedKind: SevenSegDecoder.PanelKind = SevenSegDecoder.PanelKind.FALLBACK
+  @Volatile
   private var trackedAtMs = 0L
   private var trackedMissCount = 0
 
-  // Dual-view ML Kit alternation (independent grayscale vs deskewed stroke-closed binary)
-  private var mlDispatchCounter = 0
+  // Sticky-adaptive ML Kit crop mode: sticks to whichever mode is actively producing readings!
   @Volatile
-  private var lastMlProducedText = true
+  private var preferredCropMode = SevenSegDecoder.MlBitmapMode.GRAYSCALE
 
   init {
     addView(previewView)
@@ -119,7 +132,8 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
 
   fun setZoom(zoom: Float) {
     targetZoom = zoom.coerceIn(1.0f, 3.0f)
-    applyZoom()
+    currentAutoZoom = targetZoom
+    applyZoom(currentAutoZoom)
   }
 
   fun setRoiWidth(w: Float) {
@@ -179,11 +193,11 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
           .build()
           .also { it.surfaceProvider = previewView.surfaceProvider }
 
-        // 1080p analysis gives native pixel sharpness on small far-away LCD segments
+        // Request 1440p (falls back seamlessly to 1080p) so even far-away small LCD digits stay razor sharp!
         val resolutionSelector = ResolutionSelector.Builder()
           .setResolutionStrategy(
             ResolutionStrategy(
-              Size(1920, 1080),
+              Size(2560, 1440),
               ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
             )
           )
@@ -209,29 +223,54 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         camera = cam
         isBound = true
         currentExposureIdx = 0
+        currentAutoZoom = targetZoom
         trackedUprightRect = null
         trackedMissCount = 0
+        preferredCropMode = SevenSegDecoder.MlBitmapMode.GRAYSCALE
 
-        applyZoom()
+        applyZoom(currentAutoZoom)
         if (isTorchOn) {
           cam.cameraControl.enableTorch(true)
         }
 
-        // Initial center AF/AE lock
+        // Fast initial center AF/AE lock
         previewView.postDelayed({
           focusAt(previewView.width * 0.5f, previewView.height * roiCenterYFrac)
-        }, 180)
+        }, 60)
       } catch (_: Exception) {
       }
     }, ContextCompat.getMainExecutor(reactContext))
   }
 
-  private fun applyZoom() {
+  private fun applyZoom(zoom: Float) {
     val cam = camera ?: return
     val zState = cam.cameraInfo.zoomState.value
     val minZ = zState?.minZoomRatio ?: 1.0f
-    val maxZ = zState?.maxZoomRatio ?: 3.0f
-    cam.cameraControl.setZoomRatio(targetZoom.coerceIn(minZ, maxZ))
+    val maxZ = zState?.maxZoomRatio ?: 3.5f
+    cam.cameraControl.setZoomRatio(zoom.coerceIn(minZ, maxZ))
+  }
+
+  /**
+   * Automatic distance framing: smoothly zooms in if the detected LCD/digits are far away
+   * and gently backs off if too close, so the user never needs manual zoom buttons!
+   */
+  private fun maybeAutoZoom(normViewBox: FloatArray, now: Long) {
+    if (now - lastAutoZoomMs < 420L) return
+    val boxW = normViewBox[2] - normViewBox[0]
+    val boxH = normViewBox[3] - normViewBox[1]
+    val nextZoom = when {
+      boxW in 0.03f..0.24f && boxH < 0.14f && currentAutoZoom < 2.65f ->
+        min(2.65f, currentAutoZoom + 0.38f)
+      (boxW > 0.84f || boxH > 0.42f) && currentAutoZoom > 1.15f ->
+        max(1.15f, currentAutoZoom - 0.30f)
+      else -> return
+    }
+    if (abs(nextZoom - currentAutoZoom) < 0.05f) return
+    currentAutoZoom = nextZoom
+    lastAutoZoomMs = now
+    // Clear tracked rect briefly so next frame re-locks cleanly at the new zoom scale
+    trackedUprightRect = null
+    previewView.post { applyZoom(nextZoom) }
   }
 
   private fun focusAt(x: Float, y: Float) {
@@ -243,7 +282,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         pt,
         FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
       )
-        .setAutoCancelDuration(4, TimeUnit.SECONDS)
+        .setAutoCancelDuration(2500, TimeUnit.MILLISECONDS)
         .build()
       cam.cameraControl.startFocusAndMetering(action)
       lastAutoFocusMs = System.currentTimeMillis()
@@ -254,11 +293,11 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   }
 
   private fun maybeFocusOnPanel(normViewBox: FloatArray, sharpness: Float, now: Long) {
-    if (now - lastAutoFocusMs < 2600L) return
+    if (now - lastAutoFocusMs < 1800L) return
     val cx = (normViewBox[0] + normViewBox[2]) * 0.5f
     val cy = (normViewBox[1] + normViewBox[3]) * 0.5f
     val moved = hypot((cx - lastAfNormX).toDouble(), (cy - lastAfNormY).toDouble()).toFloat()
-    if (moved > 0.16f || sharpness < 14f) {
+    if (moved > 0.12f || sharpness < 15f) {
       lastAutoFocusMs = now
       previewView.post {
         if (previewView.width > 0 && previewView.height > 0) {
@@ -271,13 +310,12 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   private fun adjustExposureIfClipped(panelP95Luma: Int, panelKind: SevenSegDecoder.PanelKind) {
     val cam = camera ?: return
     val now = System.currentTimeMillis()
-    if (now - lastExposureAdjustMs < 750L) return
+    if (now - lastExposureAdjustMs < 650L) return
     val exp = cam.cameraInfo.exposureState
     if (!exp.isExposureCompensationSupported) return
     val range = exp.exposureCompensationRange
 
     var next = currentExposureIdx
-    // Only pull down exposure when a backlit/bright LCD panel itself is blowing out
     if (panelKind != SevenSegDecoder.PanelKind.INVERTED_DARK &&
       panelP95Luma >= 246 &&
       currentExposureIdx > max(range.lower, -4)
@@ -371,7 +409,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     if (uBytes.size < uLen) uBytes = ByteArray(uLen)
     if (vBytes.size < vLen) vBytes = ByteArray(vLen)
 
-    // 3 bulk JNI copies instead of 3,000,000 per-pixel ByteBuffer.get() calls!
     yBuf.get(yBytes, 0, yLen)
     uBuf.get(uBytes, 0, uLen)
     vBuf.get(vBytes, 0, vLen)
@@ -439,9 +476,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     )
   }
 
-  /**
-   * Extracts an arbitrary upright rectangle from [snap] into RGB/Y arrays at target width <= [maxTargetW].
-   */
   private fun extractCrop(
     snap: YuvSnapshot,
     boxX0: Float,
@@ -483,7 +517,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     val upWMax = snap.uprightW - 1
     val upHMax = snap.uprightH - 1
 
-    // Precompute upright X coords once instead of dividing inside inner pixel loop
     val uxTable = IntArray(targetW) { dx -> (cx0 + dx * invScale).toInt().coerceIn(0, upWMax) }
 
     for (dy in 0 until targetH) {
@@ -586,56 +619,111 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     }
     lastFrameMs = now
 
-    val wantMl = (now - lastMlDispatchMs >= minMlIntervalMs) && mlBusy.compareAndSet(false, true)
+    val wantCroppedMl = (now - lastCroppedMlMs >= minCroppedMlIntervalMs) && mlCroppedBusy.compareAndSet(false, true)
+    val wantRawMl = (now - lastRawMlMs >= minRawMlIntervalMs) && mlRawBusy.compareAndSet(false, true)
+
     val snap = try {
       snapshotYuv(imageProxy)
     } catch (_: Exception) {
       null
     } finally {
-      // Release ImageProxy immediately right after the 3 bulk memcpy calls
       imageProxy.close()
     }
 
     if (snap == null) {
-      if (wantMl) mlBusy.set(false)
+      if (wantCroppedMl) mlCroppedBusy.set(false)
+      if (wantRawMl) mlRawBusy.set(false)
       return
     }
 
-    val mlMode = if (!wantMl) {
-      SevenSegDecoder.MlBitmapMode.NONE
-    } else {
-      // Alternate independent grayscale & deskewed stroke-closed binary for maximum accuracy + coverage.
-      // If the previous ML Kit call returned empty, flip mode immediately on the very next frame!
-      val idx = mlDispatchCounter++
-      val useGray = if (!lastMlProducedText) (idx % 2 == 1) else (idx % 2 == 0)
-      if (useGray) SevenSegDecoder.MlBitmapMode.GRAYSCALE else SevenSegDecoder.MlBitmapMode.CLOSED_BINARY
+    // Engine 3 (Concurrent Raw Full-Viewfinder ML Kit): runs completely independently of LCD panel detection!
+    // Reads ANY display type/color/angle directly from crisp full-center camera image & cross-cues tracked box!
+    if (wantRawMl) {
+      val rawW = snap.roiBoxW * 0.90f
+      val rawH = snap.roiBoxH * 0.68f
+      val rawX0 = snap.roiBoxX0 + (snap.roiBoxW - rawW) * 0.5f
+      val rawY0 = snap.roiBoxY0 + (snap.roiBoxH - rawH) * 0.5f
+      val rawCrop = extractCrop(snap, rawX0, rawY0, rawW, rawH, maxTargetW = 760)
+      val rawBmp = try {
+        SevenSegDecoder.buildRawContrastBitmap(rawCrop.r, rawCrop.b, rawCrop.y, rawCrop.w, rawCrop.h)
+      } catch (_: Exception) {
+        null
+      }
+      if (rawBmp != null) {
+        lastRawMlMs = now
+        val input = InputImage.fromBitmap(rawBmp, 0)
+        rawRecognizer.process(input)
+          .addOnSuccessListener { visionText ->
+            val mlRes = filterBestNumericLineInBitmap(visionText, rawCrop.w, rawCrop.h, 0, 0, 1f, 0)
+            if (mlRes.text.isNotBlank()) {
+              val screenBox = mlRes.boxInCrop?.let { cropToViewBox(rawCrop, it[0], it[1], it[2], it[3]) }
+              if (screenBox != null) {
+                maybeAutoZoom(screenBox, System.currentTimeMillis())
+                maybeFocusOnPanel(screenBox, 16f, System.currentTimeMillis())
+              }
+              // Cross-cue: seed tracked upright rect from Raw ML Kit's detected digits so 7-seg & Cropped ML Kit lock on!
+              val b = mlRes.boxInCrop
+              if (b != null && (trackedUprightRect == null || System.currentTimeMillis() - trackedAtMs > 280L)) {
+                val ux0 = rawCrop.uprightX0 + b[0] * rawCrop.uprightW
+                val uy0 = rawCrop.uprightY0 + b[1] * rawCrop.uprightH
+                val ux1 = rawCrop.uprightX0 + b[2] * rawCrop.uprightW
+                val uy1 = rawCrop.uprightY0 + b[3] * rawCrop.uprightH
+                if (ux1 - ux0 >= 24f && uy1 - uy0 >= 14f) {
+                  trackedUprightRect = floatArrayOf(ux0, uy0, ux1, uy1)
+                  trackedKind = SevenSegDecoder.PanelKind.FALLBACK
+                  trackedAtMs = System.currentTimeMillis()
+                }
+              }
+              emitReading(mlRes.text, "mlkit_raw", mlRes.confidence, screenBox)
+            }
+          }
+          .addOnCompleteListener {
+            rawBmp.recycle()
+            mlRawBusy.set(false)
+          }
+      } else {
+        mlRawBusy.set(false)
+      }
     }
+
+    val cropMlMode = if (wantCroppedMl) preferredCropMode else SevenSegDecoder.MlBitmapMode.NONE
 
     var fineCrop: CropChannels? = null
     var res: SevenSegDecoder.DecodeResult? = null
 
-    // Fast path: temporal panel tracking directly at 1:1 native resolution (< 2 ms)
+    // Fast path: temporal panel tracking directly at 1:1 native resolution
     val tracked = trackedUprightRect
-    if (tracked != null && now - trackedAtMs <= 550L) {
+    if (tracked != null && now - trackedAtMs <= 650L) {
       val tw = tracked[2] - tracked[0]
       val th = tracked[3] - tracked[1]
-      val padX = max(18f, tw * 0.16f)
-      val padY = max(16f, th * 0.26f)
+      // Generous padding so glare at LCD edges never clips first/last digit
+      val padX = max(24f, tw * 0.22f)
+      val padY = max(18f, th * 0.28f)
       val crop = extractCrop(
         snap,
         tracked[0] - padX,
         tracked[1] - padY,
         tw + padX * 2f,
         th + padY * 2f,
-        maxTargetW = 600
+        maxTargetW = 680
       )
-      val decoded = safeDecode(crop, mlMode, trackedKind)
-      if (!decoded.text.isNullOrBlank() || (decoded.panelKind == trackedKind && decoded.sharpness >= 12f)) {
+      val hint = if (trackedKind == SevenSegDecoder.PanelKind.FALLBACK) null else trackedKind
+      val decoded = safeDecode(crop, cropMlMode, hint)
+      if (!decoded.text.isNullOrBlank() || (hint != null && decoded.panelKind == hint && decoded.sharpness >= 11f)) {
         fineCrop = crop
         res = decoded
         trackedMissCount = 0
         if (!decoded.text.isNullOrBlank()) {
           updateTrackedPanel(crop, decoded, now)
+        }
+      } else if (hint == null && wantCroppedMl && decoded.mlKitBitmap != null) {
+        // Tracked via Raw ML Kit cross-cue -> keep crop for Cropped ML Kit verification!
+        fineCrop = crop
+        res = decoded
+        trackedMissCount++
+        if (trackedMissCount >= 3) {
+          trackedUprightRect = null
+          trackedMissCount = 0
         }
       } else {
         decoded.mlKitBitmap?.recycle()
@@ -647,7 +735,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
       }
     }
 
-    // Stage 1 -> Stage 2 coarse-to-fine scan when not locked onto a tracked panel
+    // Stage 1 -> Stage 2 coarse-to-fine scan at crisp 360px coarse width (spots far-away LCDs immediately!)
     if (res == null || fineCrop == null) {
       val coarse = extractCrop(
         snap,
@@ -655,7 +743,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         snap.roiBoxY0,
         snap.roiBoxW,
         snap.roiBoxH,
-        maxTargetW = 280
+        maxTargetW = 360
       )
       val panelRect = try {
         SevenSegDecoder.locatePanel(coarse.r, coarse.b, coarse.y, coarse.w, coarse.h)
@@ -670,8 +758,8 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
         val py0 = coarse.uprightY0 + panelRect.y0 * sy
         val pw = panelRect.w * sx
         val ph = panelRect.h * sy
-        val padX = max(16f, pw * 0.10f)
-        val padY = max(14f, ph * 0.20f)
+        val padX = max(24f, pw * 0.20f)
+        val padY = max(18f, ph * 0.26f)
 
         val crop = extractCrop(
           snap,
@@ -679,73 +767,91 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
           py0 - padY,
           pw + padX * 2f,
           ph + padY * 2f,
-          maxTargetW = 600
+          maxTargetW = 680
         )
-        val decoded = safeDecode(crop, mlMode, panelRect.kind)
+        val decoded = safeDecode(crop, cropMlMode, panelRect.kind)
         fineCrop = crop
         res = decoded
         updateTrackedPanel(crop, decoded, now)
-      } else {
-        // No obvious LCD panel found yet: feed a crisp center band to ML Kit so ANY unusual scale is still read
-        val centerH = snap.roiBoxH * 0.56f
-        val centerY = snap.roiBoxY0 + (snap.roiBoxH - centerH) * 0.5f
-        val crop = extractCrop(
-          snap,
-          snap.roiBoxX0,
-          centerY,
-          snap.roiBoxW,
-          centerH,
-          maxTargetW = 540
+
+        // Drive auto-zoom immediately when a far-away LCD panel is spotted!
+        val panelScreenBox = cropToViewBox(
+          crop,
+          decoded.panelX0.toFloat() / crop.w.toFloat(),
+          decoded.panelY0.toFloat() / crop.h.toFloat(),
+          (decoded.panelX0 + decoded.panelW).toFloat() / crop.w.toFloat(),
+          (decoded.panelY0 + decoded.panelH).toFloat() / crop.h.toFloat()
         )
-        val fallbackMode = if (wantMl) SevenSegDecoder.MlBitmapMode.GRAYSCALE else SevenSegDecoder.MlBitmapMode.NONE
-        fineCrop = crop
-        res = safeDecode(crop, fallbackMode, null)
+        maybeAutoZoom(panelScreenBox, now)
+      } else {
+        // No panel found: Engine 3 (Raw ML Kit) is already scanning full center view; release cropped slot cleanly
+        if (wantCroppedMl) mlCroppedBusy.set(false)
+        return
       }
     }
 
-    val activeCrop = fineCrop ?: run {
-      if (wantMl) mlBusy.set(false)
-      return
-    }
-    val activeRes = res ?: run {
-      if (wantMl) mlBusy.set(false)
-      return
-    }
+    val activeCrop = fineCrop
+    val activeRes = res
     adjustExposureIfClipped(activeRes.panelP95Luma, activeRes.panelKind)
 
-    // Skip emitting severely motion-blurred 7-seg guesses
+    // Engine 1 emission: Dedicated 7-Segment Decoder
     if (!activeRes.text.isNullOrBlank() && activeRes.sharpness >= 7.5f) {
       val screenBox = activeRes.normBox?.let { cropToViewBox(activeCrop, it[0], it[1], it[2], it[3]) }
       if (screenBox != null) {
+        maybeAutoZoom(screenBox, now)
         maybeFocusOnPanel(screenBox, activeRes.sharpness, now)
       }
       emitReading(activeRes.text, "7seg", activeRes.confidence, screenBox)
     }
 
-    // Engine 2: Async ML Kit OCR on the crisp cropped bitmap
-    if (wantMl) {
+    // Engine 2 emission: Sticky-Adaptive Cropped LCD ML Kit
+    if (wantCroppedMl) {
       val bmp = activeRes.mlKitBitmap
       if (bmp == null) {
-        mlBusy.set(false)
+        mlCroppedBusy.set(false)
         return
       }
-      lastMlDispatchMs = now
+      val usedMode = cropMlMode
+      lastCroppedMlMs = now
       val inputImage = InputImage.fromBitmap(bmp, 0)
-      recognizer.process(inputImage)
+      croppedRecognizer.process(inputImage)
         .addOnSuccessListener { visionText ->
-          val (filtered, conf, boxInCrop) = filterBestNumericLineWithBox(visionText, activeRes, activeCrop.w, activeCrop.h)
-          lastMlProducedText = filtered.isNotBlank()
-          if (filtered.isNotBlank()) {
-            val screenBox = boxInCrop?.let { cropToViewBox(activeCrop, it[0], it[1], it[2], it[3]) }
-            emitReading(filtered, "mlkit", conf, screenBox)
+          val mlRes = filterBestNumericLineInBitmap(
+            visionText,
+            activeCrop.w,
+            activeCrop.h,
+            activeRes.panelX0,
+            activeRes.panelY0,
+            activeRes.mlScale,
+            activeRes.mlPad
+          )
+          if (mlRes.text.isNotBlank()) {
+            // Sticky: stay on the winning preprocessing mode for maximum speed!
+            preferredCropMode = usedMode
+            val screenBox = mlRes.boxInCrop?.let { cropToViewBox(activeCrop, it[0], it[1], it[2], it[3]) }
+            if (screenBox != null) {
+              maybeAutoZoom(screenBox, System.currentTimeMillis())
+            }
+            emitReading(mlRes.text, "mlkit", mlRes.confidence, screenBox)
+          } else {
+            // Missed -> immediately flip to the complementary mode on the very next frame!
+            preferredCropMode = if (usedMode == SevenSegDecoder.MlBitmapMode.GRAYSCALE) {
+              SevenSegDecoder.MlBitmapMode.CLOSED_BINARY
+            } else {
+              SevenSegDecoder.MlBitmapMode.GRAYSCALE
+            }
           }
         }
         .addOnFailureListener {
-          lastMlProducedText = false
+          preferredCropMode = if (usedMode == SevenSegDecoder.MlBitmapMode.GRAYSCALE) {
+            SevenSegDecoder.MlBitmapMode.CLOSED_BINARY
+          } else {
+            SevenSegDecoder.MlBitmapMode.GRAYSCALE
+          }
         }
         .addOnCompleteListener {
           bmp.recycle()
-          mlBusy.set(false)
+          mlCroppedBusy.set(false)
         }
     }
   }
@@ -785,7 +891,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
 
     val prev = trackedUprightRect
     trackedUprightRect = if (prev != null && now - trackedAtMs < 400L) {
-      // Exponential smoothing prevents jitter while tracking hand motion smoothly
       floatArrayOf(
         prev[0] * 0.35f + nx0 * 0.65f,
         prev[1] * 0.35f + ny0 * 0.65f,
@@ -814,11 +919,14 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
    * Groups ML Kit elements into horizontal lines, rejects brand/unit/spec lines,
    * selects the single tallest numeric line, and maps ONLY its numeric elements' bounding box back.
    */
-  private fun filterBestNumericLineWithBox(
+  private fun filterBestNumericLineInBitmap(
     result: Text,
-    res: SevenSegDecoder.DecodeResult,
     cropW: Int,
-    cropH: Int
+    cropH: Int,
+    panelX0: Int,
+    panelY0: Int,
+    mlScale: Float,
+    mlPad: Int
   ): MlLineResult {
     data class BoxEl(
       val left: Int,
@@ -845,7 +953,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     }
     if (allEls.isEmpty()) return MlLineResult("", 0f, null)
 
-    // Cluster elements into horizontal rows by vertical center overlap
     val sortedByY = allEls.sortedBy { it.cy }
     val rows = ArrayList<MutableList<BoxEl>>()
     for (el in sortedByY) {
@@ -877,9 +984,8 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
       if (numericEls.isEmpty()) continue
 
       val maxH = numericEls.maxOf { it.height }
-      val minH = (maxH * 0.48f).toInt()
+      val minH = (maxH * 0.46f).toInt()
 
-      // Keep main-height numeric/digit-like elements plus decimal dots near baseline
       val kept = ArrayList<BoxEl>(row.size)
       for (el in row) {
         val t = el.text
@@ -894,7 +1000,6 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
       }
       if (kept.isEmpty()) continue
 
-      // Join adjacent elements only if they are spatially close (same number), else space-separate
       val sb = StringBuilder()
       for (i in kept.indices) {
         if (i > 0) {
@@ -922,7 +1027,7 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
       if (score > bestScore) {
         bestScore = score
         bestText = candidate
-        bestConf = if (digitRatio >= 0.99f) 0.90f else 0.78f
+        bestConf = if (digitRatio >= 0.99f) 0.92f else 0.78f
         bestEls = kept
       }
     }
@@ -932,11 +1037,11 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
     val uT = chosen.minOf { it.top }
     val uR = chosen.maxOf { it.right }
     val uB = chosen.maxOf { it.bottom }
-    val s = if (res.mlScale > 0f) res.mlScale else 1f
-    val rx0 = (res.panelX0 + (uL / s) - res.mlPad) / cropW.toFloat()
-    val ry0 = (res.panelY0 + (uT / s) - res.mlPad) / cropH.toFloat()
-    val rx1 = (res.panelX0 + (uR / s) - res.mlPad) / cropW.toFloat()
-    val ry1 = (res.panelY0 + (uB / s) - res.mlPad) / cropH.toFloat()
+    val s = if (mlScale > 0f) mlScale else 1f
+    val rx0 = (panelX0 + (uL / s) - mlPad) / cropW.toFloat()
+    val ry0 = (panelY0 + (uT / s) - mlPad) / cropH.toFloat()
+    val rx1 = (panelX0 + (uR / s) - mlPad) / cropW.toFloat()
+    val ry1 = (panelY0 + (uB / s) - mlPad) / cropH.toFloat()
     val norm = floatArrayOf(
       rx0.coerceIn(0f, 1f),
       ry0.coerceIn(0f, 1f),
@@ -980,7 +1085,11 @@ class ScaleScannerView(private val reactContext: ReactContext) : FrameLayout(rea
   fun cleanup() {
     stopCamera()
     try {
-      recognizer.close()
+      croppedRecognizer.close()
+    } catch (_: Exception) {
+    }
+    try {
+      rawRecognizer.close()
     } catch (_: Exception) {
     }
     analysisExecutor.shutdownNow()

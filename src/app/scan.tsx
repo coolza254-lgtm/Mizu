@@ -25,9 +25,8 @@ import {
 import { Txt } from '../ui/components/Txt';
 import { C, F, R } from '../ui/theme';
 
-const REQUIRED_FRAMES = 4;
-const ZOOM_OPTIONS = [1.0, 1.5, 2.0, 2.5] as const;
-const BOX_SPRING = { damping: 18, stiffness: 240, mass: 0.7 };
+const REQUIRED_FRAMES = 3;
+const BOX_SPRING = { damping: 18, stiffness: 260, mass: 0.65 };
 const CORNER_SIZE = 22;
 const CORNER_RADIUS = 10;
 
@@ -41,20 +40,13 @@ export default function ScanScale() {
 
   const [permission, setPermission] = useState<'checking' | 'granted' | 'denied'>('checking');
   const [torch, setTorch] = useState(false);
-  const [zoom, setZoom] = useState<number>(1.5);
   const [viewSize, setViewSize] = useState({ w: 0, h: 0 });
   const [liveValue, setLiveValue] = useState<number | null>(null);
   const [progress, setProgress] = useState(0);
   const [lockedValue, setLockedValue] = useState<number | null>(null);
   const [savedLabel, setSavedLabel] = useState<string | null>(null);
-  const [crossLocked, setCrossLocked] = useState(false);
-  const [engineInfo, setEngineInfo] = useState<{ seg: number | null; segConf: number; ml: number | null }>({
-    seg: null,
-    segConf: 0,
-    ml: null,
-  });
 
-  // Animated tracking box state (runs on UI thread via Reanimated)
+  // Smooth UI-thread corner tracking box (appears ONLY when numbers are detected)
   const boxX = useSharedValue(0);
   const boxY = useSharedValue(0);
   const boxW = useSharedValue(0);
@@ -66,12 +58,12 @@ export default function ScanScale() {
   const trackerRef = useRef(
     createDualEngineTracker({
       required: REQUIRED_FRAMES,
-      mlRequired: 3,
+      mlRequired: 2,
       windowSize: 6,
-      maxGapMs: 750,
+      maxGapMs: 850,
       min7SegConfidence: 0.7,
-      minSingle7SegConfidence: 0.8,
-      minSettleMs: 120,
+      minSingle7SegConfidence: 0.82,
+      minSettleMs: 85,
     })
   );
   const finishedRef = useRef(false);
@@ -148,7 +140,7 @@ export default function ScanScale() {
         boxY.value = y;
         boxW.value = rawW;
         boxH.value = rawH;
-        boxScale.value = 1.12;
+        boxScale.value = 1.1;
         boxScale.value = withSpring(1, BOX_SPRING);
       } else {
         boxX.value = withSpring(x, BOX_SPRING);
@@ -156,28 +148,26 @@ export default function ScanScale() {
         boxW.value = withSpring(rawW, BOX_SPRING);
         boxH.value = withSpring(rawH, BOX_SPRING);
       }
-      boxOpacity.value = withTiming(1, { duration: 120 });
+      boxOpacity.value = withTiming(1, { duration: 100 });
 
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
       hideTimerRef.current = setTimeout(() => {
         if (!finishedRef.current) {
-          boxOpacity.value = withTiming(0, { duration: 240 });
+          boxOpacity.value = withTiming(0, { duration: 220 });
           hasShownBoxRef.current = false;
         }
-      }, 550);
+      }, 600);
     },
     [viewSize, boxX, boxY, boxW, boxH, boxScale, boxOpacity]
   );
 
   const handleLockAndSave = useCallback(
-    (val: number, wasCross: boolean) => {
+    (val: number) => {
       finishedRef.current = true;
       setLockedValue(val);
-      setCrossLocked(wasCross);
       setProgress(REQUIRED_FRAMES);
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
 
-      // Subtle satisfying lock pop
       boxScale.value = withSequence(
         withSpring(1.07, { damping: 14, stiffness: 320 }),
         withSpring(1, { damping: 16, stiffness: 260 })
@@ -185,7 +175,7 @@ export default function ScanScale() {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
 
       if (!bottle) {
-        timerRef.current = setTimeout(() => closeToWeigh(val), 280);
+        timerRef.current = setTimeout(() => closeToWeigh(val), 220);
         return;
       }
 
@@ -195,31 +185,29 @@ export default function ScanScale() {
         if (isFirst) {
           st.weigh(bottle.id, val);
           setSavedLabel(`เริ่มนับที่ ${Math.max(0, val - bottle.tare)} ml`);
-          timerRef.current = setTimeout(() => router.replace('/'), 500);
+          timerRef.current = setTimeout(() => router.replace('/'), 380);
           return;
         }
         if (res.kind === 'belowTare' || (res.kind === 'drink' && res.big)) {
-          // Safety guard: suspicious reading -> let user review in weigh screen!
-          timerRef.current = setTimeout(() => closeToWeigh(val), 240);
+          timerRef.current = setTimeout(() => closeToWeigh(val), 220);
           return;
         }
         st.weigh(bottle.id, val);
         if (res.kind === 'drink') setSavedLabel(`บันทึกแล้ว · ดื่มไป ${res.ml} ml`);
         else if (res.kind === 'refill') setSavedLabel(`บันทึกแล้ว · เติม +${res.added} ml`);
         else setSavedLabel(`บันทึกแล้ว · ${val} g`);
-        timerRef.current = setTimeout(() => router.replace('/'), 500);
+        timerRef.current = setTimeout(() => router.replace('/'), 380);
         return;
       }
 
-      // Fill mode
       const fill = evaluateFill(bottle, val);
       if (fill.kind !== 'ok') {
-        timerRef.current = setTimeout(() => closeToWeigh(val), 240);
+        timerRef.current = setTimeout(() => closeToWeigh(val), 220);
         return;
       }
       st.fill(bottle.id, val);
       setSavedLabel(fill.added === null ? `บันทึกแล้ว · ${fill.total} ml` : `บันทึกแล้ว · เติม +${fill.added} ml`);
-      timerRef.current = setTimeout(() => router.replace('/'), 500);
+      timerRef.current = setTimeout(() => router.replace('/'), 380);
     },
     [bottle, mode, st, closeToWeigh, boxScale]
   );
@@ -228,7 +216,9 @@ export default function ScanScale() {
     (e: ScaleTextEvent) => {
       if (finishedRef.current) return;
       const { text: raw, box } = e.nativeEvent;
-      const source: ScaleSource = e.nativeEvent.source === '7seg' ? '7seg' : 'mlkit';
+      const rawSrc = e.nativeEvent.source;
+      const source: ScaleSource =
+        rawSrc === '7seg' ? '7seg' : rawSrc === 'mlkit_raw' ? 'mlkit_raw' : 'mlkit';
       const conf = typeof e.nativeEvent.confidence === 'number' ? e.nativeEvent.confidence : 1;
       const parsed = parseScaleReading(raw, range);
 
@@ -239,19 +229,9 @@ export default function ScanScale() {
       const state = trackerRef.current.push(source, parsed, conf);
       setLiveValue(state.candidate);
       setProgress(state.count);
-      if (source === '7seg' && parsed !== null) {
-        const pct = Math.round(conf * 100);
-        setEngineInfo((prev) =>
-          prev.seg === parsed && Math.round(prev.segConf * 100) === pct
-            ? prev
-            : { ...prev, seg: parsed, segConf: conf }
-        );
-      } else if (source === 'mlkit' && parsed !== null) {
-        setEngineInfo((prev) => (prev.ml === parsed ? prev : { ...prev, ml: parsed }));
-      }
 
       if (state.stable !== null) {
-        handleLockAndSave(state.stable, state.crossConfirmed);
+        handleLockAndSave(state.stable);
       }
     },
     [range, animateToBox, handleLockAndSave]
@@ -274,9 +254,9 @@ export default function ScanScale() {
 
   const scannerAvailable = isNativeScaleScannerAvailable() && NativeScaleScanner !== null;
   const isLocked = lockedValue !== null;
-  const scanAccent = '#5EEAD4';
-  const accent = isLocked ? '#34D399' : scanAccent;
+  const accent = isLocked ? '#34D399' : '#5EEAD4';
   const cornerThickness = isLocked ? 4 : 3;
+  const progressPct = Math.min(100, Math.round((progress / REQUIRED_FRAMES) * 100));
 
   return (
     <View style={{ flex: 1, backgroundColor: '#000' }} onLayout={onLayout}>
@@ -285,27 +265,25 @@ export default function ScanScale() {
           style={StyleSheet.absoluteFill}
           active={!isLocked}
           torch={torch}
-          zoom={zoom}
+          zoom={1.65}
           roiWidth={1.0}
-          roiHeight={0.86}
+          roiHeight={0.88}
           roiCenterY={0.5}
           onScaleText={handleScaleText}
         />
       )}
 
-      {/* Dynamic animated focus brackets (appears smoothly only when a number is found!) */}
+      {/* Dynamic corner brackets (clean viewfinder until digits appear!) */}
       <Animated.View pointerEvents="none" style={trackingStyle}>
-        {/* Soft inner glow tint */}
         <View
           style={[
             StyleSheet.absoluteFill,
             {
               borderRadius: CORNER_RADIUS,
-              backgroundColor: isLocked ? 'rgba(52,211,153,0.20)' : 'rgba(94,234,212,0.12)',
+              backgroundColor: isLocked ? 'rgba(52,211,153,0.22)' : 'rgba(94,234,212,0.12)',
             },
           ]}
         />
-        {/* 4 sleek L-corner brackets */}
         <View
           style={{
             position: 'absolute',
@@ -359,27 +337,27 @@ export default function ScanScale() {
           }}
         />
 
-        {/* Floating number pill right above the detected digits */}
+        {/* Floating gram pill right above detected digits */}
         <View
           style={{
             position: 'absolute',
             top: -38,
             alignSelf: 'center',
             paddingHorizontal: 14,
-            paddingVertical: 5,
+            paddingVertical: 4,
             borderRadius: R.pill,
-            backgroundColor: isLocked ? 'rgba(67,211,168,0.92)' : 'rgba(7,18,36,0.82)',
+            backgroundColor: isLocked ? '#34D399' : 'rgba(12,20,18,0.82)',
             borderWidth: 1,
             borderColor: accent,
           }}
         >
-          <Txt style={{ fontFamily: F.num, fontSize: 16, color: isLocked ? '#041E17' : '#fff' }}>
+          <Txt style={{ fontFamily: F.num, fontSize: 16, color: isLocked ? '#042017' : '#fff' }}>
             {lockedValue ?? liveValue ?? '...'} g
           </Txt>
         </View>
       </Animated.View>
 
-      {/* Top controls */}
+      {/* Ultra-clean Top Bar: just title, torch, close */}
       <View
         style={{
           position: 'absolute',
@@ -391,37 +369,41 @@ export default function ScanScale() {
           justifyContent: 'space-between',
         }}
       >
-        <View>
-          <Txt v="title" style={{ color: '#fff', fontSize: 18, textShadowColor: 'rgba(0,0,0,0.45)', textShadowRadius: 8, textShadowOffset: { width: 0, height: 1 } }}>
-            สแกนตาชั่ง
-          </Txt>
-          <Txt v="sub" style={{ color: 'rgba(255,255,255,0.82)', fontSize: 12, textShadowColor: 'rgba(0,0,0,0.45)', textShadowRadius: 6, textShadowOffset: { width: 0, height: 1 } }}>
-            ส่องให้เห็นตัวเลข · บันทึกอัตโนมัติ
-          </Txt>
-        </View>
+        <Txt
+          style={{
+            fontFamily: F.title,
+            color: '#fff',
+            fontSize: 18,
+            textShadowColor: 'rgba(0,0,0,0.45)',
+            textShadowRadius: 8,
+            textShadowOffset: { width: 0, height: 1 },
+          }}
+        >
+          สแกนตาชั่ง
+        </Txt>
         <View style={{ flexDirection: 'row', gap: 10 }}>
           {scannerAvailable && permission === 'granted' && (
             <Jelly
               onPress={() => setTorch((t) => !t)}
               style={{
-                width: 44,
-                height: 44,
-                borderRadius: 22,
-                backgroundColor: torch ? C.primary : 'rgba(7,18,36,0.55)',
+                width: 42,
+                height: 42,
+                borderRadius: 21,
+                backgroundColor: torch ? '#5EEAD4' : 'rgba(12,20,18,0.52)',
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
             >
-              <IconBolt size={20} color="#fff" filled={torch} />
+              <IconBolt size={19} color={torch ? '#06201D' : '#fff'} filled={torch} />
             </Jelly>
           )}
           <Jelly
             onPress={() => closeToWeigh()}
             style={{
-              width: 44,
-              height: 44,
-              borderRadius: 22,
-              backgroundColor: 'rgba(7,18,36,0.55)',
+              width: 42,
+              height: 42,
+              borderRadius: 21,
+              backgroundColor: 'rgba(12,20,18,0.52)',
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -431,7 +413,7 @@ export default function ScanScale() {
         </View>
       </View>
 
-      {/* Bottom status / zoom / fallback */}
+      {/* Ultra-clean Bottom Status (ZERO zoom buttons, ZERO debug clutter!) */}
       <View
         style={{
           position: 'absolute',
@@ -439,7 +421,7 @@ export default function ScanScale() {
           left: 24,
           right: 24,
           alignItems: 'center',
-          gap: 10,
+          gap: 12,
         }}
       >
         {!scannerAvailable ? (
@@ -463,88 +445,39 @@ export default function ScanScale() {
               paddingHorizontal: 22,
               paddingVertical: 12,
               borderRadius: R.pill,
-              backgroundColor: 'rgba(67,211,168,0.92)',
+              backgroundColor: '#34D399',
             }}
           >
-            <Txt style={{ fontFamily: F.semi, fontSize: 15, color: '#041E17' }}>
-              {savedLabel} {crossLocked ? '✓✓' : '✓'}
-            </Txt>
+            <Txt style={{ fontFamily: F.title, fontSize: 15, color: '#042017' }}>{savedLabel} ✓</Txt>
           </View>
         ) : (
           <>
-            {/* Quick zoom chips */}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  backgroundColor: 'rgba(7,18,36,0.62)',
-                  borderRadius: R.pill,
-                  padding: 4,
-                  gap: 2,
-                  borderWidth: 1,
-                  borderColor: 'rgba(255,255,255,0.14)',
-                }}
-              >
-                {ZOOM_OPTIONS.map((z) => {
-                  const active = zoom === z;
-                  return (
-                    <Jelly
-                      key={z}
-                      onPress={() => setZoom(z)}
-                      style={{
-                        paddingHorizontal: 12,
-                        paddingVertical: 5,
-                        borderRadius: R.pill,
-                        backgroundColor: active ? scanAccent : 'transparent',
-                      }}
-                    >
-                      <Txt style={{ fontFamily: F.num, fontSize: 12, color: active ? '#06201D' : 'rgba(255,255,255,0.88)' }}>
-                        {z === 1 ? '1×' : `${z}×`}
-                      </Txt>
-                    </Jelly>
-                  );
-                })}
-              </View>
-              <Jelly
-                onPress={() => closeToWeigh()}
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
-                  borderRadius: R.pill,
-                  backgroundColor: 'rgba(15,24,22,0.72)',
-                  borderWidth: 1,
-                  borderColor: 'rgba(255,255,255,0.16)',
-                }}
-              >
-                <Txt style={{ fontFamily: F.semi, fontSize: 12, color: '#fff' }}>กรอกเอง</Txt>
-              </Jelly>
-            </View>
-
-            {/* Stability dots */}
-            <View style={{ flexDirection: 'row', gap: 7, alignItems: 'center' }}>
-              {Array.from({ length: REQUIRED_FRAMES }).map((_, i) => (
-                <View
-                  key={i}
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 4,
-                    backgroundColor: i < progress ? accent : 'rgba(255,255,255,0.32)',
-                  }}
-                />
-              ))}
-            </View>
-
-            <Txt style={{ fontFamily: F.semi, fontSize: 12, color: 'rgba(255,255,255,0.82)' }}>
-              {liveValue !== null ? `พบ ${liveValue} g · กำลังยืนยันความแม่นยำ` : 'กำลังมองหาหน้าจอตาชั่ง...'}
-            </Txt>
-
-            {(engineInfo.seg !== null || engineInfo.ml !== null) && (
-              <Txt style={{ fontFamily: F.num, fontSize: 11, color: 'rgba(255,255,255,0.52)' }}>
-                7-seg: {engineInfo.seg !== null ? `${engineInfo.seg} (${Math.round(engineInfo.segConf * 100)}%)` : '-'} · OCR:{' '}
-                {engineInfo.ml !== null ? engineInfo.ml : '-'}
+            <View
+              style={{
+                paddingHorizontal: 18,
+                paddingVertical: 10,
+                borderRadius: R.pill,
+                backgroundColor: 'rgba(12,20,18,0.68)',
+                borderWidth: 1,
+                borderColor: liveValue !== null ? 'rgba(94,234,212,0.55)' : 'rgba(255,255,255,0.14)',
+                alignItems: 'center',
+                gap: 6,
+                minWidth: 210,
+              }}
+            >
+              <Txt style={{ fontFamily: F.semi, fontSize: 13.5, color: '#fff' }}>
+                {liveValue !== null ? `พบ ${liveValue} g · กำลังยืนยัน` : 'ส่องไปที่ตัวเลขบนตาชั่ง'}
               </Txt>
-            )}
+              {liveValue !== null && (
+                <View style={{ width: 120, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.2)', overflow: 'hidden' }}>
+                  <View style={{ width: `${Math.max(18, progressPct)}%`, height: '100%', borderRadius: 2, backgroundColor: accent }} />
+                </View>
+              )}
+            </View>
+
+            <Jelly onPress={() => closeToWeigh()} style={{ paddingHorizontal: 14, paddingVertical: 6 }}>
+              <Txt style={{ fontFamily: F.semi, fontSize: 12.5, color: 'rgba(255,255,255,0.68)' }}>กรอกเลขเอง</Txt>
+            </Jelly>
           </>
         )}
       </View>

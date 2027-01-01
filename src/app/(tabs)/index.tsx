@@ -4,8 +4,7 @@ import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native'
 import Svg, { Defs, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { Bottle3D } from '../../bottle3d/Bottle3D';
 import { SPEC } from '../../bottle3d/profile';
-import { capacityMl, fillFraction, lastsUntil, refillsNeeded, remainingMl, targetWeightAfter } from '../../domain/intake';
-import { fmtClock, fmtTime } from '../../domain/time';
+import { capacityMl, fillFraction, remainingMl, targetWeightAfter } from '../../domain/intake';
 import { adviceNow, currentBottle, todayPlan, useApp } from '../../store/useApp';
 import { useUpdateStore } from '../../services/updateStore';
 import { UndoBar } from '../../ui/components/Bits';
@@ -16,7 +15,7 @@ import { LevelMarker } from '../../ui/components/LevelMarker';
 import { isNativeScaleScannerAvailable } from '../../ui/components/NativeScaleScanner';
 import { Screen } from '../../ui/components/Screen';
 import { Txt } from '../../ui/components/Txt';
-import { C, F, R } from '../../ui/theme';
+import { C, card, F, R } from '../../ui/theme';
 import { useScrolling } from '../../ui/useScrolling';
 
 const TH_DAYS = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'];
@@ -47,17 +46,15 @@ export default function Home() {
   const status = (() => {
     switch (plan.status) {
       case 'done':
-        return { label: 'ถึงเป้าแล้ว', color: C.mint, bg: C.mintSoft };
+        return { label: 'ครบเป้า', color: C.mint, bg: C.mintSoft };
       case 'behind':
-        return { label: `ช้ากว่าแผน ${Math.round(-plan.diff / 10) * 10} ml`, color: C.sun, bg: C.sunSoft };
+        return { label: `ขาด ${Math.round(-plan.diff / 10) * 10} ml`, color: C.sun, bg: C.sunSoft };
       case 'ahead':
-        return { label: 'นำหน้าแผน', color: C.mint, bg: C.mintSoft };
+        return { label: 'นำแผน', color: C.mint, bg: C.mintSoft };
       case 'before':
-        return { label: 'ยังไม่ถึงเวลาตื่น', color: C.sub, bg: C.soft };
       case 'night':
-        return { label: 'ได้เวลานอนแล้ว', color: C.sub, bg: C.soft };
       case 'late':
-        return { label: 'ใกล้เวลานอน', color: C.sub, bg: C.soft };
+        return { label: 'พักผ่อน', color: C.sub, bg: C.soft };
       default:
         return { label: 'ตามแผน', color: C.primary, bg: C.primarySoft };
     }
@@ -68,28 +65,23 @@ export default function Home() {
   const level = bottle ? fillFraction(bottle, bottle.current) : 0.6;
   const advice = useMemo(() => adviceNow(st, plan, now), [plan, now]);
   const targetW = bottle && bottle.current !== null && advice.ml > 0 ? targetWeightAfter(bottle, advice.ml) : null;
-  const runsOut = bottle ? lastsUntil(plan.slots, water, now) : null;
-  const planning = plan.status !== 'night' && plan.status !== 'done';
-  const refills = bottle && planning ? refillsNeeded(plan.remaining, water, cap) : 0;
   const low = !!bottle && bottle.current !== null && level < 0.15;
 
   const dayPct = Math.min(1, Math.max(0, plan.pct));
   const pacePct = plan.goal > 0 ? Math.min(1, Math.max(0, plan.expectedNow / plan.goal)) : 0;
-  const heroH = Math.max(250, Math.min(340, winH * 0.35));
+  const heroH = Math.max(270, Math.min(370, winH * 0.39));
 
-  const bottleWhisper = (() => {
-    if (!bottle || bottle.current === null) return 'ชั่งครั้งแรกเพื่อเริ่มนับ';
-    if (low) return 'ใกล้หมดแล้ว · เตรียมเติมน้ำ';
-    if (plan.status === 'night') return 'พร้อมสำหรับพรุ่งนี้';
-    if (plan.status === 'done' || plan.slots.length === 0) return 'พอสำหรับวันนี้แล้ว';
-    if (runsOut) return `พอถึง ~${fmtTime(runsOut)}${refills > 0 ? ` · เติมอีก ${refills} ครั้ง` : ''}`;
-    return 'พอถึงเข้านอน';
-  })();
-
-  const adviceSummary = (() => {
+  const focalPill = (() => {
     if (!bottle || bottle.current === null) return null;
-    if (advice.ml <= 0) return advice.title;
-    return targetW !== null ? `ควรดื่ม ~${advice.ml} ml · ชั่งให้เหลือ ${targetW} g` : `ควรดื่ม ~${advice.ml} ml`;
+    if (low) return { text: 'ใกล้หมด · เติมน้ำ', tone: 'warn' as const };
+    if (plan.status === 'done') return { text: 'ครบเป้าวันนี้แล้ว', tone: 'done' as const };
+    if (advice.ml > 0) {
+      return {
+        text: targetW !== null ? `ควรดื่ม ~${advice.ml} ml · เหลือ ~${targetW} g` : `ควรดื่ม ~${advice.ml} ml`,
+        tone: 'default' as const,
+      };
+    }
+    return null;
   })();
 
   return (
@@ -100,7 +92,7 @@ export default function Home() {
           <View style={styles.updateWrap}>
             <Jelly onPress={openUpdateModal} style={styles.updatePill} haptic="light">
               <View style={styles.updateDot} />
-              <Txt style={styles.updateText}>มีอัปเดต v{updateAvailable.latest} · แตะเพื่ออัปเดตในแอป</Txt>
+              <Txt style={styles.updateText}>อัปเดต v{updateAvailable.latest} พร้อมติดตั้ง</Txt>
             </Jelly>
             <Jelly onPress={dismissUpdateBanner} style={styles.updateClose} haptic="light">
               <IconClose size={14} color={C.sub} />
@@ -119,8 +111,8 @@ export default function Home() {
           </View>
         </View>
 
-        {/* ---------- 2. Hero Daily Progress + Horizon Pace Bar ---------- */}
-        <View style={styles.progressSection}>
+        {/* ---------- 2. Hero Daily Progress Card ---------- */}
+        <View style={styles.progressCard}>
           <View style={styles.progressHead}>
             <View style={styles.progressNumRow}>
               <CountText value={Math.round(plan.drunk)} style={styles.heroNum} />
@@ -131,7 +123,6 @@ export default function Home() {
             </Txt>
           </View>
 
-          {/* Sleek full-width horizon bar with live schedule pace tick */}
           <View style={styles.paceTrack}>
             <View
               style={[
@@ -147,25 +138,16 @@ export default function Home() {
             )}
           </View>
 
-          <View style={styles.progressMetaRow}>
-            <Txt style={styles.progressMeta}>
-              {plan.status === 'night' || plan.status === 'before'
-                ? `เริ่มวันใหม่ ${fmtClock(st.settings.wakeMin)}`
-                : plan.remaining > 0
-                  ? `เหลืออีก ${fmt(plan.remaining)} ml`
-                  : 'ครบเป้าวันนี้แล้ว'}
-            </Txt>
-            {boostOn && <Txt style={[styles.progressMeta, { color: C.sun }]}>+{st.extraToday} ml เพิ่มพิเศษ</Txt>}
-          </View>
+          {boostOn && <Txt style={styles.boostTag}>+{st.extraToday} ml เป้าพิเศษวันนี้</Txt>}
         </View>
 
         {/* ---------- 3. Centered 3D Bottle Sanctuary ---------- */}
         <View style={[styles.bottleStage, { height: heroH }]}>
           <Svg width={width} height={heroH} style={StyleSheet.absoluteFill}>
             <Defs>
-              <RadialGradient id="warmHalo" cx={width / 2} cy={heroH * 0.54} r={heroH * 0.48} gradientUnits="userSpaceOnUse">
-                <Stop offset="0" stopColor="#3A9BA5" stopOpacity={0.13} />
-                <Stop offset="1" stopColor="#3A9BA5" stopOpacity={0} />
+              <RadialGradient id="warmHalo" cx={width / 2} cy={heroH * 0.54} r={heroH * 0.46} gradientUnits="userSpaceOnUse">
+                <Stop offset="0" stopColor="#2E8B84" stopOpacity={0.12} />
+                <Stop offset="1" stopColor="#2E8B84" stopOpacity={0} />
               </RadialGradient>
             </Defs>
             <Rect x={0} y={0} width={width} height={heroH} fill="url(#warmHalo)" />
@@ -189,115 +171,86 @@ export default function Home() {
           />
         </View>
 
-        {/* Centered Bottle Telemetry + Next-Sip Whisper */}
+        {/* Minimal Bottle Telemetry (Zero Clutter) */}
         <View style={styles.bottleCaption}>
-          {bottle && (
+          {bottle && bottle.current !== null ? (
             <View style={styles.bottleStatLine}>
-              <Txt style={styles.bottleLabel}>เหลือในกระบอก</Txt>
               <Txt style={[styles.bottleAmount, { color: low ? C.sun : C.text }]}>{fmt(water)} ml</Txt>
-              <Txt style={styles.bottlePct}>({Math.round(level * 100)}%)</Txt>
+              <Txt style={styles.bottleLabel}>ในกระบอก</Txt>
             </View>
+          ) : (
+            <Txt style={styles.bottleLabel}>ชั่งครั้งแรกเพื่อเริ่มนับ</Txt>
           )}
-          <Txt style={styles.bottleWhisper}>{bottleWhisper}</Txt>
-          {adviceSummary && (
-            <View style={styles.adviceChip}>
-              <Txt style={styles.adviceText}>{adviceSummary}</Txt>
+
+          {focalPill && (
+            <View
+              style={[
+                styles.adviceChip,
+                focalPill.tone === 'warn' && { backgroundColor: C.sunSoft },
+                focalPill.tone === 'done' && { backgroundColor: C.mintSoft },
+              ]}
+            >
+              <Txt
+                style={[
+                  styles.adviceText,
+                  focalPill.tone === 'warn' && { color: C.sun },
+                  focalPill.tone === 'done' && { color: C.mint },
+                ]}
+              >
+                {focalPill.text}
+              </Txt>
             </View>
           )}
         </View>
 
-        {/* ---------- 4. Single Unmistakable Thumb Action Dock ---------- */}
+        {/* ---------- 4. Clean 4-Action Thumb Dock ---------- */}
         <View style={styles.dock}>
           {bottle && (
-            <>
-              <Jelly
-                haptic="medium"
-                depth={0.96}
-                onPress={() =>
-                  router.push({
-                    pathname: canScan ? '/scan' : '/weigh',
-                    params: { mode: 'weigh', bottleId: String(bottle.id) },
-                  })
-                }
-                style={styles.primaryBtn}
-              >
-                {canScan ? <IconCamera size={20} color={C.white} /> : <IconScale size={20} color={C.white} />}
-                <Txt style={styles.primaryBtnText}>{canScan ? 'สแกนตาชั่ง' : 'ชั่งกระบอก'}</Txt>
-              </Jelly>
+            <Jelly
+              haptic="medium"
+              depth={0.96}
+              onPress={() =>
+                router.push({
+                  pathname: canScan ? '/scan' : '/weigh',
+                  params: { mode: 'weigh', bottleId: String(bottle.id) },
+                })
+              }
+              style={styles.primaryBtn}
+            >
+              {canScan ? <IconCamera size={20} color={C.white} /> : <IconScale size={20} color={C.white} />}
+              <Txt style={styles.primaryBtnText}>{canScan ? 'สแกนตาชั่ง' : 'ชั่งกระบอก'}</Txt>
+            </Jelly>
+          )}
 
-              {/* Quiet inline text-icon row (zero heavy button clutter) */}
-              <View style={styles.inlineRow}>
+          <View style={styles.secondaryBar}>
+            {bottle && (
+              <>
                 <View style={{ flex: 1 }}>
                   <Jelly
                     haptic="light"
                     depth={0.95}
                     onPress={() => router.push({ pathname: '/weigh', params: { mode: 'weigh', bottleId: String(bottle.id) } })}
-                    style={styles.inlineBtn}
+                    style={styles.secondaryBtn}
                   >
                     <IconScale size={15} color={C.sub} />
-                    <Txt style={styles.inlineText}>กรอกเลข</Txt>
+                    <Txt style={styles.secondaryText}>กรอกเลข</Txt>
                   </Jelly>
                 </View>
-                <View style={styles.inlineSep} />
+                <View style={styles.secondarySep} />
                 <View style={{ flex: 1 }}>
-                  <Jelly
-                    haptic="medium"
-                    depth={0.95}
-                    onPress={() => st.fill(bottle.id)}
-                    style={styles.inlineBtn}
-                  >
+                  <Jelly haptic="medium" depth={0.95} onPress={() => st.fill(bottle.id)} style={styles.secondaryBtn}>
                     <IconFill size={15} color={C.mint} />
-                    <Txt style={[styles.inlineText, { color: C.mint }]}>เติมเต็ม</Txt>
+                    <Txt style={[styles.secondaryText, { color: C.mint }]}>เติมเต็ม</Txt>
                   </Jelly>
                 </View>
-                <View style={styles.inlineSep} />
-                <View style={{ flex: 1 }}>
-                  <Jelly
-                    haptic="light"
-                    depth={0.95}
-                    onPress={() =>
-                      router.push({
-                        pathname: canScan ? '/scan' : '/weigh',
-                        params: { mode: 'fill', bottleId: String(bottle.id) },
-                      })
-                    }
-                    style={styles.inlineBtn}
-                  >
-                    {canScan ? <IconCamera size={15} color={C.sub} /> : <IconFill size={15} color={C.sub} />}
-                    <Txt style={styles.inlineText}>{canScan ? 'สแกนเติม' : 'เติมน้ำ'}</Txt>
-                  </Jelly>
-                </View>
-              </View>
-            </>
-          )}
-
-          {/* Hairline + Quiet Quick-Log Strip */}
-          <View style={styles.hairline} />
-          <View style={styles.quickRow}>
-            <Jelly haptic="light" depth={0.94} onPress={() => st.quick(150)} style={styles.quickPill}>
-              <Txt style={styles.quickText}>+150</Txt>
-            </Jelly>
-            <Jelly haptic="light" depth={0.94} onPress={() => st.quick(250)} style={styles.quickPill}>
-              <Txt style={styles.quickText}>+250</Txt>
-            </Jelly>
-            <Jelly
-              haptic="light"
-              depth={0.94}
-              onPress={() => router.push({ pathname: '/weigh', params: { mode: 'quick' } })}
-              style={styles.quickPill}
-            >
-              <Txt style={styles.quickText}>ดื่มที่อื่น</Txt>
-            </Jelly>
-            <Jelly
-              haptic="light"
-              depth={0.94}
-              onPress={() => st.setBoost(boostOn ? 0 : 500)}
-              style={[styles.quickPill, boostOn && styles.quickPillActive]}
-            >
-              <Txt style={[styles.quickText, boostOn && { color: C.sun }]}>
-                {boostOn ? `+${st.extraToday}` : 'ร้อน/ออกกำลัง'}
-              </Txt>
-            </Jelly>
+                <View style={styles.secondarySep} />
+              </>
+            )}
+            <View style={{ flex: 1 }}>
+              <Jelly haptic="light" depth={0.95} onPress={() => st.quick(250)} style={styles.secondaryBtn}>
+                <Txt style={styles.secondaryText}>+250 ml</Txt>
+              </Jelly>
+            </View>
           </View>
         </View>
       </ScrollView>
@@ -311,7 +264,7 @@ export default function Home() {
 
 const styles = StyleSheet.create({
   scroll: {
-    paddingBottom: 24,
+    paddingBottom: 26,
   },
   updateWrap: {
     flexDirection: 'row',
@@ -354,11 +307,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 22,
-    paddingTop: 10,
+    paddingTop: 12,
   },
   dateText: {
     fontFamily: F.semi,
-    fontSize: 13.5,
+    fontSize: 14,
     color: C.sub,
   },
   statusPill: {
@@ -378,10 +331,14 @@ const styles = StyleSheet.create({
     fontFamily: F.semi,
     fontSize: 12,
   },
-  progressSection: {
-    paddingHorizontal: 22,
-    paddingTop: 14,
-    gap: 8,
+  progressCard: {
+    ...card,
+    marginHorizontal: 22,
+    marginTop: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 15,
+    borderRadius: R.lg,
+    gap: 10,
   },
   progressHead: {
     flexDirection: 'row',
@@ -393,19 +350,19 @@ const styles = StyleSheet.create({
     alignItems: 'baseline',
   },
   heroNum: {
-    fontSize: 40,
-    lineHeight: 46,
+    fontSize: 38,
+    lineHeight: 44,
     color: C.text,
     letterSpacing: -0.6,
   },
   heroGoal: {
     fontFamily: F.body,
-    fontSize: 15,
+    fontSize: 14.5,
     color: C.sub,
   },
   heroPct: {
     fontFamily: F.num,
-    fontSize: 18,
+    fontSize: 17,
   },
   paceTrack: {
     height: 7,
@@ -424,17 +381,12 @@ const styles = StyleSheet.create({
     bottom: 0,
     width: 2,
     backgroundColor: C.text,
-    opacity: 0.45,
+    opacity: 0.4,
   },
-  progressMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  progressMeta: {
-    fontFamily: F.body,
-    fontSize: 12.5,
-    color: C.sub,
+  boostTag: {
+    fontFamily: F.semi,
+    fontSize: 11.5,
+    color: C.sun,
   },
   bottleStage: {
     marginTop: 4,
@@ -444,39 +396,30 @@ const styles = StyleSheet.create({
   bottleCaption: {
     alignItems: 'center',
     paddingHorizontal: 22,
-    gap: 4,
-    marginTop: -4,
+    gap: 8,
+    marginTop: -2,
   },
   bottleStatLine: {
     flexDirection: 'row',
     alignItems: 'baseline',
     gap: 6,
   },
+  bottleAmount: {
+    fontFamily: F.num,
+    fontSize: 20,
+  },
   bottleLabel: {
     fontFamily: F.body,
     fontSize: 13.5,
     color: C.sub,
   },
-  bottleAmount: {
-    fontFamily: F.num,
-    fontSize: 17,
-  },
-  bottlePct: {
-    fontFamily: F.numMed,
-    fontSize: 13,
-    color: C.sub,
-  },
-  bottleWhisper: {
-    fontFamily: F.body,
-    fontSize: 12.5,
-    color: C.sub,
-  },
   adviceChip: {
-    marginTop: 6,
     paddingHorizontal: 14,
     paddingVertical: 6,
     borderRadius: R.pill,
-    backgroundColor: C.soft,
+    backgroundColor: C.surface,
+    borderWidth: 1,
+    borderColor: C.line,
   },
   adviceText: {
     fontFamily: F.semi,
@@ -485,7 +428,7 @@ const styles = StyleSheet.create({
   },
   dock: {
     paddingHorizontal: 22,
-    marginTop: 16,
+    marginTop: 20,
     gap: 10,
   },
   primaryBtn: {
@@ -496,67 +439,41 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 9,
+    shadowColor: '#196A62',
+    shadowOpacity: 0.2,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 4,
   },
   primaryBtnText: {
     color: C.white,
     fontFamily: F.title,
     fontSize: 16.5,
   },
-  inlineRow: {
+  secondaryBar: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: C.surface,
     borderRadius: R.md,
     borderWidth: 1,
     borderColor: C.line,
-    height: 44,
+    height: 46,
   },
-  inlineBtn: {
-    height: 44,
+  secondaryBtn: {
+    height: 46,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
   },
-  inlineSep: {
+  secondarySep: {
     width: StyleSheet.hairlineWidth,
     height: 20,
     backgroundColor: C.line,
   },
-  inlineText: {
+  secondaryText: {
     fontFamily: F.semi,
-    fontSize: 13,
+    fontSize: 13.5,
     color: C.text,
-  },
-  hairline: {
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: C.line,
-    marginTop: 4,
-  },
-  quickRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  quickPill: {
-    flex: 1,
-    height: 34,
-    borderRadius: R.pill,
-    borderWidth: 1,
-    borderColor: C.line,
-    backgroundColor: C.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 6,
-  },
-  quickPillActive: {
-    borderColor: 'rgba(198,122,40,0.45)',
-    backgroundColor: C.sunSoft,
-  },
-  quickText: {
-    fontFamily: F.semi,
-    fontSize: 12,
-    color: C.sub,
   },
 });

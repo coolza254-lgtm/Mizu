@@ -1,5 +1,5 @@
 /**
- * Pure parsing and stability tracking for digital scale LCD readings (7-segment + ML Kit OCR).
+ * Pure parsing and stability tracking for digital scale LCD readings (7-segment + dual ML Kit OCR).
  */
 
 export type ScaleRange = {
@@ -52,7 +52,9 @@ function tokenToNumber(token: string): number | null {
   const trimmed = token.trim();
   if (!trimmed || trimmed.startsWith('-') || trimmed.startsWith('−')) return null;
 
-  const cleaned = normalizeCommas(trimmed);
+  // Strip stray leading/trailing glare punctuation (e.g. "574°", "574:", "•574") while preserving decimal dot
+  const depunct = trimmed.replace(/^[^0-9a-zA-Z|.!]+|[^0-9a-zA-Z|.!]+$/g, '');
+  const cleaned = normalizeCommas(depunct);
   if (!cleaned || UNIT_WORDS.test(cleaned)) return null;
 
   // Strip a trailing standalone unit letter only if preceded by digits/dot (e.g. "574g", "574.5g")
@@ -221,14 +223,14 @@ export function scaleRangeForBottle(bottle: { tare: number; full: number } | nul
   return { min, max };
 }
 
-export type ScaleSource = '7seg' | 'mlkit';
+export type ScaleSource = '7seg' | 'mlkit' | 'mlkit_raw';
 
 export type DualStabilityState = StabilityState & {
-  /** True when the lock happened via agreement between 7-seg and ML Kit. */
+  /** True when the lock happened via cross-agreement between any two independent engines. */
   crossConfirmed: boolean;
   /** Latest valid reading from the dedicated 7-segment decoder. */
   last7Seg: number | null;
-  /** Latest valid reading from ML Kit OCR. */
+  /** Latest valid reading from ML Kit OCR (cropped or raw). */
   lastMlKit: number | null;
 };
 
@@ -292,14 +294,14 @@ function summarizeVotes(votes: TimedVote[]): {
 }
 
 /**
- * Conflict-aware, weighted dual-engine consensus tracker fusing the dedicated 7-segment decoder
- * with independent ML Kit OCR.
+ * Conflict-aware, weighted 3-engine consensus tracker fusing:
+ *  1. `7seg`      — dedicated geometric 7-segment decoder
+ *  2. `mlkit`     — cropped enhanced/stroke-closed ML Kit OCR
+ *  3. `mlkit_raw` — independent full-viewfinder raw camera ML Kit OCR
  *
- * - Cross-engine agreement locks ultra-fast (after `minSettleMs`) with very high precision.
- * - Active conflict guard: 7-seg can NEVER override an actively disagreeing ML Kit reading by
- *   frame-rate spam; ML Kit can only override a conflicting 7-seg after extra confirmation (`mlRequired + 1`).
- * - Single-engine fallback: ML Kit locks fast (`mlRequired` frames) on non-7seg/unusual scales;
- *   7-seg alone requires `required` frames with high mean confidence (`minSingle7SegConfidence`).
+ * - Agreement between ANY TWO independent engines locks ultra-fast (after `minSettleMs`).
+ * - Active conflict guard: `7seg` never overrides an actively disagreeing neural OCR engine.
+ * - Single neural OCR engine locks quickly (`mlRequired` frames) when no other engine contradicts it.
  */
 export function createDualEngineTracker(opts?: {
   required?: number;
@@ -313,13 +315,14 @@ export function createDualEngineTracker(opts?: {
   const required = opts?.required ?? 3;
   const mlRequired = opts?.mlRequired ?? Math.max(2, Math.min(required, 3));
   const windowSize = opts?.windowSize ?? 6;
-  const maxGapMs = opts?.maxGapMs ?? 700;
+  const maxGapMs = opts?.maxGapMs ?? 800;
   const min7SegConfidence = opts?.min7SegConfidence ?? 0.62;
   const minSingle7SegConfidence = opts?.minSingle7SegConfidence ?? Math.max(min7SegConfidence + 0.08, 0.78);
   const minSettleMs = opts?.minSettleMs ?? 0;
 
   let segVotes: TimedVote[] = [];
   let mlVotes: TimedVote[] = [];
+  let rawVotes: TimedVote[] = [];
 
   const prune = (votes: TimedVote[], now: number): TimedVote[] =>
     votes.filter((v) => now - v.at <= maxGapMs);
@@ -328,6 +331,7 @@ export function createDualEngineTracker(opts?: {
     let earliest = Number.POSITIVE_INFINITY;
     for (const v of segVotes) if (v.value === val && v.at < earliest) earliest = v.at;
     for (const v of mlVotes) if (v.value === val && v.at < earliest) earliest = v.at;
+    for (const v of rawVotes) if (v.value === val && v.at < earliest) earliest = v.at;
     return earliest;
   };
 
@@ -335,72 +339,104 @@ export function createDualEngineTracker(opts?: {
     push(source: ScaleSource, value: number | null, confidence = 1, now = Date.now()): DualStabilityState {
       segVotes = prune(segVotes, now);
       mlVotes = prune(mlVotes, now);
+      rawVotes = prune(rawVotes, now);
 
       const accepted =
         value !== null && (source !== '7seg' || confidence >= min7SegConfidence) ? value : null;
 
       if (accepted !== null) {
+        const entry = { value: accepted, conf: confidence, at: now };
         if (source === '7seg') {
-          segVotes.push({ value: accepted, conf: confidence, at: now });
+          segVotes.push(entry);
           if (segVotes.length > windowSize) segVotes.shift();
-        } else {
-          mlVotes.push({ value: accepted, conf: confidence, at: now });
+        } else if (source === 'mlkit') {
+          mlVotes.push(entry);
           if (mlVotes.length > windowSize) mlVotes.shift();
+        } else {
+          rawVotes.push(entry);
+          if (rawVotes.length > windowSize) rawVotes.shift();
         }
       }
 
       const last7 = segVotes.length > 0 ? segVotes[segVotes.length - 1] : null;
-      const lastMl = mlVotes.length > 0 ? mlVotes[mlVotes.length - 1] : null;
+      const lastCrop = mlVotes.length > 0 ? mlVotes[mlVotes.length - 1] : null;
+      const lastRaw = rawVotes.length > 0 ? rawVotes[rawVotes.length - 1] : null;
+      const latestMl =
+        lastCrop && lastRaw
+          ? lastCrop.at >= lastRaw.at
+            ? lastCrop
+            : lastRaw
+          : lastCrop ?? lastRaw;
+
       const segTop = summarizeVotes(segVotes);
       const mlTop = summarizeVotes(mlVotes);
+      const rawTop = summarizeVotes(rawVotes);
 
-      // 1. Cross-engine agreement: both engines' latest valid readings match!
-      if (accepted !== null && last7 !== null && lastMl !== null && last7.value === accepted && lastMl.value === accepted) {
-        const spanMs = now - earliestMatchingAt(accepted);
-        if (spanMs >= minSettleMs) {
+      // 1. Cross-engine agreement: ANY TWO independent engines' latest active readings match!
+      if (accepted !== null) {
+        let agreeingEngines = 0;
+        if (last7 !== null && last7.value === accepted) agreeingEngines++;
+        if (lastCrop !== null && lastCrop.value === accepted) agreeingEngines++;
+        if (lastRaw !== null && lastRaw.value === accepted) agreeingEngines++;
+
+        if (agreeingEngines >= 2) {
+          const spanMs = now - earliestMatchingAt(accepted);
+          if (spanMs >= minSettleMs) {
+            return {
+              stable: accepted,
+              candidate: accepted,
+              count: required,
+              required,
+              crossConfirmed: true,
+              last7Seg: last7?.value ?? null,
+              lastMlKit: latestMl?.value ?? null,
+            };
+          }
           return {
-            stable: accepted,
+            stable: null,
             candidate: accepted,
-            count: required,
-            required,
-            crossConfirmed: true,
-            last7Seg: last7.value,
-            lastMlKit: lastMl.value,
-          };
-        }
-        return {
-          stable: null,
-          candidate: accepted,
-          count: Math.max(1, required - 1),
-          required,
-          crossConfirmed: false,
-          last7Seg: last7.value,
-          lastMlKit: lastMl.value,
-        };
-      }
-
-      // Check whether the two engines are actively disagreeing right now
-      const hasConflict = last7 !== null && lastMl !== null && last7.value !== lastMl.value;
-
-      // 2. Single-engine ML Kit lock (fast when no conflict; requires +1 extra confirmation during conflict)
-      if (source === 'mlkit' && accepted !== null && mlTop.value === accepted) {
-        const needed = hasConflict ? mlRequired + 1 : mlRequired;
-        const spanMs = mlTop.lastAt - mlTop.firstAt;
-        if (mlTop.count >= needed && spanMs >= minSettleMs) {
-          return {
-            stable: accepted,
-            candidate: accepted,
-            count: required,
+            count: Math.max(1, required - 1),
             required,
             crossConfirmed: false,
             last7Seg: last7?.value ?? null,
-            lastMlKit: lastMl?.value ?? null,
+            lastMlKit: latestMl?.value ?? null,
           };
         }
       }
 
-      // 3. Single-engine 7-seg lock (ONLY when ML Kit is NOT actively contradicting it, and confidence is high!)
-      if (source === '7seg' && accepted !== null && !hasConflict && segTop.value === accepted) {
+      // Check active conflicts
+      const neuralDisagreesWith7Seg =
+        last7 !== null &&
+        ((lastCrop !== null && lastCrop.value !== last7.value) ||
+          (lastRaw !== null && lastRaw.value !== last7.value));
+      const anyDisagreesWithAccepted =
+        accepted !== null &&
+        ((last7 !== null && last7.value !== accepted) ||
+          (lastCrop !== null && lastCrop.value !== accepted) ||
+          (lastRaw !== null && lastRaw.value !== accepted));
+
+      // 2. Single neural OCR engine lock (fast when uncontradicted; +1 extra read during conflict)
+      if ((source === 'mlkit' || source === 'mlkit_raw') && accepted !== null) {
+        const top = source === 'mlkit' ? mlTop : rawTop;
+        if (top.value === accepted) {
+          const needed = anyDisagreesWithAccepted ? mlRequired + 1 : mlRequired;
+          const spanMs = top.lastAt - top.firstAt;
+          if (top.count >= needed && spanMs >= minSettleMs) {
+            return {
+              stable: accepted,
+              candidate: accepted,
+              count: required,
+              required,
+              crossConfirmed: false,
+              last7Seg: last7?.value ?? null,
+              lastMlKit: latestMl?.value ?? null,
+            };
+          }
+        }
+      }
+
+      // 3. Single-engine 7-seg lock (ONLY when neither neural OCR engine contradicts it, and confidence is high!)
+      if (source === '7seg' && accepted !== null && !neuralDisagreesWith7Seg && segTop.value === accepted) {
         const spanMs = segTop.lastAt - segTop.firstAt;
         if (segTop.count >= required && segTop.meanConf >= minSingle7SegConfidence && spanMs >= minSettleMs) {
           return {
@@ -410,20 +446,25 @@ export function createDualEngineTracker(opts?: {
             required,
             crossConfirmed: false,
             last7Seg: last7?.value ?? null,
-            lastMlKit: lastMl?.value ?? null,
+            lastMlKit: latestMl?.value ?? null,
           };
         }
       }
 
-      // 4. Flicker-free leading candidate & normalized progress for UI dots
+      // 4. Flicker-free leading candidate & normalized progress
       const mlFrac = mlTop.count > 0 ? mlTop.count / mlRequired : 0;
+      const rawFrac = rawTop.count > 0 ? rawTop.count / mlRequired : 0;
       const segFrac = segTop.count > 0 ? segTop.count / required : 0;
+
       let candidate: number | null = null;
       let displayCount = 0;
 
-      if (mlTop.value !== null && mlFrac >= segFrac) {
+      if (mlTop.value !== null && mlFrac >= rawFrac && mlFrac >= segFrac) {
         candidate = mlTop.value;
         displayCount = Math.min(required - 1, Math.max(1, Math.round(mlFrac * required)));
+      } else if (rawTop.value !== null && rawFrac >= segFrac) {
+        candidate = rawTop.value;
+        displayCount = Math.min(required - 1, Math.max(1, Math.round(rawFrac * required)));
       } else if (segTop.value !== null) {
         candidate = segTop.value;
         displayCount = Math.min(required - 1, segTop.count);
@@ -436,12 +477,13 @@ export function createDualEngineTracker(opts?: {
         required,
         crossConfirmed: false,
         last7Seg: last7?.value ?? null,
-        lastMlKit: lastMl?.value ?? null,
+        lastMlKit: latestMl?.value ?? null,
       };
     },
     reset() {
       segVotes = [];
       mlVotes = [];
+      rawVotes = [];
     },
   };
 }

@@ -1,11 +1,11 @@
 import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
-import { Alert, ScrollView, useWindowDimensions, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Svg, { Line, Rect, Text as SvgText } from 'react-native-svg';
 import * as repo from '../../db/repo';
 import { computeGoal } from '../../domain/goal';
 import { fracAt, makeCurve } from '../../domain/planner';
-import { dailyTotals, hourlyTotals, lastNDays, peakHour, streak } from '../../domain/stats';
+import { dailyTotals, hourlyTotals, lastNDays, streak } from '../../domain/stats';
 import { DAY, fmtTime, logicalDayKey, logicalDayStart } from '../../domain/time';
 import type { Intake } from '../../domain/types';
 import { useApp } from '../../store/useApp';
@@ -19,14 +19,18 @@ import { C, card, F, R } from '../../ui/theme';
 type Range = 'day' | 'week' | 'month';
 const TH_DOW = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
 
-function Tile({ label, value, unit }: { label: string; value: string; unit?: string }) {
+function KpiStrip({ items }: { items: { label: string; value: string; unit?: string }[] }) {
   return (
-    <View style={{ flexBasis: '47%', flexGrow: 1, ...card, borderRadius: R.md, padding: 14 }}>
-      <Txt v="sub">{label}</Txt>
-      <View style={{ flexDirection: 'row', alignItems: 'baseline', gap: 4 }}>
-        <Txt style={{ fontFamily: F.num, fontSize: 24, color: C.text }}>{value}</Txt>
-        {unit ? <Txt v="sub">{unit}</Txt> : null}
-      </View>
+    <View style={styles.kpiStrip}>
+      {items.map((it, idx) => (
+        <View key={it.label} style={[styles.kpiCell, idx > 0 && styles.kpiBorder]}>
+          <Txt style={styles.kpiLabel}>{it.label}</Txt>
+          <View style={styles.kpiValRow}>
+            <Txt style={styles.kpiValue}>{it.value}</Txt>
+            {it.unit ? <Txt style={styles.kpiUnit}>{it.unit}</Txt> : null}
+          </View>
+        </View>
+      ))}
     </View>
   );
 }
@@ -35,7 +39,7 @@ export default function Stats() {
   const st = useApp();
   const { width } = useWindowDimensions();
   const [range, setRange] = useState<Range>('day');
-  const [offset, setOffset] = useState(0); // days back for day view
+  const [offset, setOffset] = useState(0);
   const s = st.settings;
   const now = Date.now();
   const chartW = width - 72;
@@ -70,7 +74,7 @@ export default function Stats() {
   const hourOrder = Array.from({ length: 24 }, (_, i) => (s.dayStartHour + i) % 24);
 
   const onEntry = (it: Intake) => {
-    Alert.alert(`${fmtTime(it.at)} · ${it.ml} ml`, it.source === 'bottle' ? `จาก ${bottleName(it.bottleId)}` : 'ดื่มจากที่อื่น', [
+    Alert.alert(`${fmtTime(it.at)} · ${it.ml} ml`, it.source === 'bottle' ? bottleName(it.bottleId) || 'กระบอก' : 'ดื่มจากที่อื่น', [
       { text: 'ยกเลิก', style: 'cancel' },
       { text: 'แก้ไข', onPress: () => router.push({ pathname: '/weigh', params: { mode: 'edit', editId: String(it.id), initial: String(it.ml) } }) },
       { text: 'ลบ', style: 'destructive', onPress: () => st.deleteEntry(it.id) },
@@ -83,17 +87,12 @@ export default function Stats() {
   const withData = days.filter((d) => d.total > 0);
   const avg = withData.length ? Math.round(withData.reduce((a, d) => a + d.total, 0) / withData.length) : 0;
   const hit = days.filter((d) => d.total >= d.goal).length;
-  const rangeIntakes = data.intakes.filter((i) => i.at >= days[0].start);
-  const byHour = new Array(24).fill(0);
-  rangeIntakes.forEach((i) => (byHour[new Date(i.at).getHours()] += i.ml));
-  const peak = peakHour(byHour);
-  const avgSip = rangeIntakes.length ? Math.round(rangeIntakes.reduce((a, i) => a + i.ml, 0) / rangeIntakes.length) : 0;
   const strk = streak(now, data.totals, (k) => (k === repo.todayKey(s) ? st.goal : data.goalFor(k)), s.dayStartHour);
   const maxDay = Math.max(...days.map((d) => Math.max(d.total, d.goal)), 1);
 
   return (
     <Screen>
-      <ScrollView contentContainerStyle={{ padding: 20, gap: 14, paddingBottom: 40 }}>
+      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
         <Txt v="title">สถิติ</Txt>
         <Segmented<Range>
           value={range}
@@ -107,30 +106,40 @@ export default function Stats() {
 
         {range === 'day' ? (
           <>
-            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Jelly onPress={() => setOffset((o) => Math.min(30, o + 1))} style={{ padding: 8 }}>
+            <View style={styles.dayNav}>
+              <Jelly onPress={() => setOffset((o) => Math.min(30, o + 1))} style={styles.dayNavBtn}>
                 <IconChevron dir="left" color={C.primaryDark} />
               </Jelly>
               <Txt v="h2">{offset === 0 ? 'วันนี้' : offset === 1 ? 'เมื่อวาน' : dayKey}</Txt>
-              <Jelly onPress={() => setOffset((o) => Math.max(0, o - 1))} disabled={offset === 0} style={{ padding: 8 }}>
-                <IconChevron color={C.primaryDark} />
+              <Jelly onPress={() => setOffset((o) => Math.max(0, o - 1))} disabled={offset === 0} style={styles.dayNavBtn}>
+                <IconChevron color={offset === 0 ? C.faint : C.primaryDark} />
               </Jelly>
             </View>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
-              <Tile label="ดื่มแล้ว" value={dayTotal.toLocaleString('en-US')} unit={`/ ${dayGoal.toLocaleString('en-US')} ml`} />
-              <Tile label="สำเร็จ" value={`${Math.round((dayTotal / Math.max(1, dayGoal)) * 100)}`} unit="%" />
-              <Tile label="จำนวนครั้ง" value={String(dayIntakes.length)} unit="ครั้ง" />
-              <Tile label="เฉลี่ยต่อครั้ง" value={dayIntakes.length ? String(Math.round(dayTotal / dayIntakes.length)) : '-'} unit="ml" />
-            </View>
+
+            <KpiStrip
+              items={[
+                { label: 'ดื่มแล้ว', value: dayTotal.toLocaleString('en-US'), unit: 'ml' },
+                { label: 'สำเร็จ', value: `${Math.round((dayTotal / Math.max(1, dayGoal)) * 100)}`, unit: '%' },
+                { label: 'จำนวนครั้ง', value: String(dayIntakes.length) },
+              ]}
+            />
+
             <Card>
-              <Txt v="sub" style={{ marginBottom: 8 }}>
-                รายชั่วโมง · <Txt style={{ color: C.primary }}>■</Txt> ดื่มจริง <Txt style={{ color: C.faint }}>■</Txt> แผน
-              </Txt>
+              <View style={styles.chartHead}>
+                <Txt v="sub">รายชั่วโมง</Txt>
+                <View style={styles.legendRow}>
+                  <View style={[styles.legendDot, { backgroundColor: C.primary }]} />
+                  <Txt v="small">จริง</Txt>
+                  <View style={[styles.legendDot, { backgroundColor: C.faint, marginLeft: 8 }]} />
+                  <Txt v="small">แผน</Txt>
+                </View>
+              </View>
               <HourChart hours={hourOrder.map((h) => hours[h])} plan={hourOrder.map((h) => planHours[h])} labels={hourOrder} width={chartW} />
             </Card>
-            <Card style={{ paddingVertical: 6 }}>
+
+            <Card style={{ paddingVertical: 4 }}>
               {dayIntakes.length === 0 ? (
-                <Txt v="sub" style={{ paddingVertical: 14, textAlign: 'center' }}>
+                <Txt v="sub" style={{ paddingVertical: 16, textAlign: 'center' }}>
                   ยังไม่มีบันทึก
                 </Txt>
               ) : (
@@ -138,11 +147,13 @@ export default function Stats() {
                   const rd = it.readingId ? repo.readingFor(it.readingId) : null;
                   return (
                     <Jelly key={it.id} depth={0.97} onPress={() => onEntry(it)}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 12, gap: 12, borderTopWidth: idx ? 1 : 0, borderColor: C.line }}>
-                        <Txt style={{ fontFamily: F.numMed, color: C.sub, width: 48 }}>{fmtTime(it.at)}</Txt>
-                        <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: it.source === 'bottle' ? C.primary : C.sun }} />
+                      <View style={[styles.logRow, idx > 0 && styles.logBorder]}>
+                        <Txt style={styles.logTime}>{fmtTime(it.at)}</Txt>
+                        <View style={[styles.logDot, { backgroundColor: it.source === 'bottle' ? C.primary : C.sun }]} />
                         <View style={{ flex: 1 }}>
-                          <Txt>{it.source === 'bottle' ? bottleName(it.bottleId) || 'กระบอก' : 'ดื่มจากที่อื่น'}</Txt>
+                          <Txt style={{ fontFamily: F.semi, fontSize: 14 }}>
+                            {it.source === 'bottle' ? bottleName(it.bottleId) || 'กระบอก' : 'แก้วนอกกระบอก'}
+                          </Txt>
                           {rd && rd.prevWeight !== null && (
                             <Txt v="small">
                               {Math.round(rd.prevWeight)} → {Math.round(rd.weight)} g
@@ -156,27 +167,25 @@ export default function Stats() {
                 })
               )}
             </Card>
-            <Txt v="small" style={{ textAlign: 'center' }}>
-              แตะรายการเพื่อแก้ไขหรือลบ
-            </Txt>
           </>
         ) : (
           <>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
-              <Tile label="เฉลี่ยต่อวัน" value={avg.toLocaleString('en-US')} unit="ml" />
-              <Tile label="วันที่ถึงเป้า" value={`${hit}/${n}`} unit="วัน" />
-              <Tile label="ต่อเนื่อง" value={String(strk)} unit="วัน 🔥" />
-              <Tile label="ดื่มบ่อยสุดช่วง" value={peak === null ? '-' : `${String(peak).padStart(2, '0')}:00`} />
-              <Tile label="เฉลี่ยต่อครั้ง" value={String(avgSip || '-')} unit="ml" />
-              <Tile label="รวม" value={(withData.reduce((a, d) => a + d.total, 0) / 1000).toFixed(1)} unit="ลิตร" />
-            </View>
+            <KpiStrip
+              items={[
+                { label: 'เฉลี่ย/วัน', value: avg.toLocaleString('en-US'), unit: 'ml' },
+                { label: 'ถึงเป้า', value: `${hit}/${n}`, unit: 'วัน' },
+                { label: 'ต่อเนื่อง', value: String(strk), unit: 'วัน' },
+              ]}
+            />
+
             <Card>
               <DayBars days={days} max={maxDay} width={chartW} labelEvery={range === 'week' ? 1 : 5} />
             </Card>
+
             {range === 'month' && (
               <Card>
                 <Txt v="sub" style={{ marginBottom: 10 }}>
-                  ปฏิทิน
+                  ปฏิทิน 30 วัน
                 </Txt>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                   {days.map((d) => {
@@ -188,7 +197,7 @@ export default function Stats() {
                           width: (chartW - 6 * 6) / 7,
                           aspectRatio: 1,
                           borderRadius: 10,
-                          backgroundColor: p >= 1 ? C.primary : p > 0 ? `rgba(25,106,98,${0.14 + p * 0.50})` : C.soft,
+                          backgroundColor: p >= 1 ? C.primary : p > 0 ? `rgba(25,106,98,${0.14 + p * 0.5})` : C.soft,
                           alignItems: 'center',
                           justifyContent: 'center',
                         }}
@@ -215,9 +224,7 @@ function HourChart({ hours, plan, labels, width }: { hours: number[]; plan: numb
     <Svg width={width} height={h + 18}>
       {hours.map((v, i) => {
         const ph = (plan[i] / max) * h;
-        return (
-          <Rect key={`p${i}`} x={i * bw + 1} y={h - ph} width={bw - 2} height={ph} rx={3} fill={C.faint} opacity={0.45} />
-        );
+        return <Rect key={`p${i}`} x={i * bw + 1} y={h - ph} width={bw - 2} height={ph} rx={3} fill={C.faint} opacity={0.4} />;
       })}
       {hours.map((v, i) => {
         const vh = (v / max) * h;
@@ -260,3 +267,90 @@ function DayBars({ days, max, width, labelEvery }: { days: { key: string; total:
     </Svg>
   );
 }
+
+const styles = StyleSheet.create({
+  scroll: {
+    padding: 20,
+    gap: 14,
+    paddingBottom: 40,
+  },
+  dayNav: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  dayNavBtn: {
+    padding: 8,
+  },
+  kpiStrip: {
+    ...card,
+    borderRadius: R.lg,
+    flexDirection: 'row',
+    paddingVertical: 14,
+  },
+  kpiCell: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
+  },
+  kpiBorder: {
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    borderLeftColor: C.line,
+  },
+  kpiLabel: {
+    fontFamily: F.body,
+    fontSize: 12,
+    color: C.sub,
+  },
+  kpiValRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 3,
+  },
+  kpiValue: {
+    fontFamily: F.num,
+    fontSize: 21,
+    color: C.text,
+  },
+  kpiUnit: {
+    fontFamily: F.body,
+    fontSize: 12,
+    color: C.sub,
+  },
+  chartHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  legendRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  legendDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  logRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    gap: 12,
+  },
+  logBorder: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: C.line,
+  },
+  logTime: {
+    fontFamily: F.numMed,
+    color: C.sub,
+    width: 48,
+  },
+  logDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+});
